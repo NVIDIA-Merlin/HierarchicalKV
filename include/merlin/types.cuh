@@ -125,6 +125,8 @@ struct Bucket {
   /// @brief not visible to users
   D* digests_;
   V* vectors;  // Pinned memory or HBM
+  // Independent in-flight key fingerprints for nonunique single-bucket upsert.
+  uint32_t upsert_claims;
 
   __forceinline__ __device__ D* digests(int index) const {
     return digests_ + index;

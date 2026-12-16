@@ -106,8 +106,8 @@ struct ExportIfPredFunctor {
 
 class CustomizedAllocator : public virtual BaseAllocator {
  public:
-  CustomizedAllocator(){};
-  ~CustomizedAllocator() override{};
+  CustomizedAllocator() {};
+  ~CustomizedAllocator() override {};
 
   void alloc(const MemoryType type, void** ptr, size_t size,
              unsigned int pinned_flags = cudaHostAllocDefault) override {
@@ -4183,4 +4183,81 @@ TEST(MerlinHashTableTest, RepeatedKeyHasOneSlotAfterEviction) {
   CUDA_CHECK(cudaFree(keys));
   CUDA_CHECK(cudaFree(values));
   CUDA_CHECK(cudaFree(scores));
+}
+
+template <int Strategy>
+void check_repeated_keys_with_reserved_tail() {
+  constexpr size_t slots = 128;
+  constexpr size_t width = 32;
+  // A partial warp at tile sizes 4 and 8, with reserved keys among live tiles.
+  constexpr size_t n = 4099;
+  nv::merlin::HashTable<K, V, S, Strategy> table;
+  TableOptions options;
+  options.init_capacity = options.max_capacity = slots;
+  options.max_bucket_size = slots;
+  options.dim = width;
+  options.max_hbm_for_vectors = slots * width * sizeof(V);
+  table.init(options);
+  std::vector<K> host_keys(n, 1);
+  std::vector<S> host_scores(n);
+  std::vector<V> host_values(n * width);
+  S expected_sum = 0;
+  for (size_t i = 0; i < n; ++i) {
+    if (i % 7 == 0) host_keys[i] = nv::merlin::DEFAULT_EMPTY_KEY;
+    host_scores[i] = i + 1;
+    if (host_keys[i] == 1) expected_sum += host_scores[i];
+    for (size_t j = 0; j < width; ++j) {
+      const S version = Strategy == EvictStrategy::kLfu ? 1 : host_scores[i];
+      host_values[i * width + j] = static_cast<V>(version * width + j);
+    }
+  }
+  K* keys;
+  V* values;
+  S* scores;
+  bool* found;
+  CUDA_CHECK(cudaMalloc(&keys, n * sizeof(K)));
+  CUDA_CHECK(cudaMalloc(&values, n * width * sizeof(V)));
+  CUDA_CHECK(cudaMalloc(&scores, n * sizeof(S)));
+  CUDA_CHECK(cudaMalloc(&found, sizeof(bool)));
+  CUDA_CHECK(cudaMemcpy(keys, host_keys.data(), n * sizeof(K),
+                        cudaMemcpyHostToDevice));
+  CUDA_CHECK(cudaMemcpy(values, host_values.data(), n * width * sizeof(V),
+                        cudaMemcpyHostToDevice));
+  CUDA_CHECK(cudaMemcpy(scores, host_scores.data(), n * sizeof(S),
+                        cudaMemcpyHostToDevice));
+  table.insert_or_assign(n, keys, values, scores, 0, false);
+  const K query = 1;
+  CUDA_CHECK(cudaMemcpy(keys, &query, sizeof(K), cudaMemcpyHostToDevice));
+  table.find(1, keys, values, found, scores, 0);
+  bool present = false;
+  S score = 0;
+  CUDA_CHECK(cudaMemcpy(&present, found, sizeof(bool), cudaMemcpyDeviceToHost));
+  CUDA_CHECK(cudaMemcpy(&score, scores, sizeof(S), cudaMemcpyDeviceToHost));
+  CUDA_CHECK(cudaMemcpy(host_values.data(), values, width * sizeof(V),
+                        cudaMemcpyDeviceToHost));
+  EXPECT_TRUE(present);
+  EXPECT_EQ(table.size(0), 1u);
+  if constexpr (Strategy == EvictStrategy::kLfu) {
+    EXPECT_EQ(score, expected_sum);
+  } else {
+    EXPECT_GE(score, 1u);
+    EXPECT_LE(score, n);
+    EXPECT_NE((score - 1) % 7, 0u);
+  }
+  for (size_t j = 0; j < width; ++j) {
+    const S version = Strategy == EvictStrategy::kLfu ? 1 : score;
+    EXPECT_EQ(host_values[j], static_cast<V>(version * width + j));
+  }
+  CUDA_CHECK(cudaFree(keys));
+  CUDA_CHECK(cudaFree(values));
+  CUDA_CHECK(cudaFree(scores));
+  CUDA_CHECK(cudaFree(found));
+}
+
+TEST(MerlinHashTableTest, RepeatedKeysKeepLfuIncrementsWithReservedTail) {
+  check_repeated_keys_with_reserved_tail<EvictStrategy::kLfu>();
+}
+
+TEST(MerlinHashTableTest, RepeatedKeysKeepValueAndScoreWithReservedTail) {
+  check_repeated_keys_with_reserved_tail<EvictStrategy::kCustomized>();
 }

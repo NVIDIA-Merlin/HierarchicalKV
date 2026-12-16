@@ -1290,7 +1290,7 @@ struct KernelSelector_Upsert {
 };
 
 template <class K, class V, class S, int Strategy, uint32_t TILE_SIZE = 4,
-          bool SerializeBucket = false>
+          bool ClaimKey = false>
 __global__ void upsert_kernel_with_io_core(
     const Table<K, V, S>* __restrict table, Bucket<K, V, S>* buckets,
     const size_t bucket_max_size, const size_t buckets_num, const size_t dim,
@@ -1308,8 +1308,8 @@ __global__ void upsert_kernel_with_io_core(
 
     const K insert_key = keys[key_idx];
 
-    if (IS_RESERVED_KEY<K>(insert_key)) {
-      continue;
+    if constexpr (!ClaimKey) {
+      if (IS_RESERVED_KEY<K>(insert_key)) continue;
     }
 
     const S insert_score = g.shfl(
@@ -1324,87 +1324,107 @@ __global__ void upsert_kernel_with_io_core(
     Bucket<K, V, S>* bucket = get_key_position<K>(
         buckets, insert_key, bkt_idx, start_idx, buckets_num, bucket_max_size);
 
-    // With repeated input keys, two misses can choose different victims.
-    // Serialize lookup through publication so a later contender sees the
-    // newly published key. Use a full warp to avoid sibling tiles spinning
-    // while the owner waits to reconverge.
-    if constexpr (SerializeBucket) {
-      static_assert(TILE_SIZE == 32);
-      table->locks[bkt_idx].acquire(g);
-    }
-    OccupyResult occupy_result{OccupyResult::INITIAL};
-    const int bucket_size = g.shfl(
-        g.thread_rank() == 0 ? atomicAdd(buckets_size + bkt_idx, 0) : 0, 0);
+    // Equal keys claim the same fingerprint before lookup through publication.
+    // Different fingerprints can proceed in parallel; the original slot CAS
+    // still protects each duplicate or victim's vector and score.
+    auto* claims =
+        reinterpret_cast<AtomicPos<uint32_t>*>(&bucket->upsert_claims);
+    const uint32_t claim = 1u << (get_digest<K>(insert_key) & 31);
+    // Derive participation from the launch bounds, independently of which
+    // sibling tiles happen to be active when this instruction is issued.
+    const size_t warp_remaining = N - (t & ~size_t{31});
+    const unsigned warp_mask = warp_remaining < 32
+                                   ? 0xffffffffu >> (32 - warp_remaining)
+                                   : 0xffffffffu;
+    bool done = IS_RESERVED_KEY<K>(insert_key);
     do {
-      if (bucket_size < bucket_max_size) {
-        occupy_result = find_and_lock_when_vacant<K, V, S, TILE_SIZE>(
-            g, bucket, insert_key, insert_score, evicted_key, start_idx,
-            key_pos, src_lane, bucket_max_size);
-      } else {
-        start_idx = (start_idx / TILE_SIZE) * TILE_SIZE;
-        occupy_result = find_and_lock_when_full<K, V, S, TILE_SIZE,
-                                                ScoreFunctor::LOCK_MEM_ORDER,
-                                                ScoreFunctor::UNLOCK_MEM_ORDER>(
-            g, bucket, insert_key, insert_score, evicted_key, start_idx,
-            key_pos, src_lane, bucket_max_size);
+      if (!done) {
+        bool acquired = true;
+        if constexpr (ClaimKey) {
+          if (g.thread_rank() == 0) {
+            acquired =
+                !(claims->fetch_or(claim, cuda::std::memory_order_acquire) &
+                  claim);
+          }
+          acquired = g.shfl(acquired, 0);
+        }
+        if (acquired) {
+          // Share the leader's acquire with the lanes that perform lookup.
+          if constexpr (ClaimKey) g.sync();
+          src_lane = -1;
+          OccupyResult occupy_result{OccupyResult::INITIAL};
+          const int bucket_size = g.shfl(
+              g.thread_rank() == 0 ? atomicAdd(buckets_size + bkt_idx, 0) : 0,
+              0);
+          do {
+            if (bucket_size < bucket_max_size) {
+              occupy_result =
+                  find_and_lock_when_vacant<K, V, S, TILE_SIZE, ClaimKey>(
+                      g, bucket, insert_key, insert_score, evicted_key,
+                      start_idx, key_pos, src_lane, bucket_max_size);
+            } else {
+              start_idx = (start_idx / TILE_SIZE) * TILE_SIZE;
+              occupy_result = find_and_lock_when_full<
+                  K, V, S, TILE_SIZE, ScoreFunctor::LOCK_MEM_ORDER,
+                  ScoreFunctor::UNLOCK_MEM_ORDER, ClaimKey>(
+                  g, bucket, insert_key, insert_score, evicted_key, start_idx,
+                  key_pos, src_lane, bucket_max_size);
+            }
+            if (src_lane >= 0) occupy_result = g.shfl(occupy_result, src_lane);
+            if constexpr (ClaimKey) break;
+          } while (occupy_result == OccupyResult::CONTINUE);
+
+          done = occupy_result != OccupyResult::CONTINUE;
+          if (done && occupy_result != OccupyResult::REFUSED) {
+            g.sync();
+            if ((occupy_result == OccupyResult::OCCUPIED_EMPTY ||
+                 occupy_result == OccupyResult::OCCUPIED_RECLAIMED) &&
+                g.thread_rank() == src_lane) {
+              atomicAdd(&(buckets_size[bkt_idx]), 1);
+            }
+            copy_vector<V, TILE_SIZE>(g, insert_value,
+                                      bucket->vectors + key_pos * dim, dim);
+            g.sync();
+            if (g.thread_rank() == src_lane) {
+              ScoreFunctor::update(bucket, key_pos, scores, key_idx,
+                                   insert_score,
+                                   occupy_result != OccupyResult::DUPLICATE);
+              bucket->digests(key_pos)[0] = get_digest<K>(insert_key);
+              bucket->keys(key_pos)->store(insert_key,
+                                           ScoreFunctor::UNLOCK_MEM_ORDER);
+            }
+          }
+          // Drop the claim on success, refusal and retry alike. In particular,
+          // never wait on a busy slot while holding a fingerprint claim.
+          if constexpr (ClaimKey) {
+            g.sync();
+            if (g.thread_rank() == 0)
+              claims->fetch_and(~claim, cuda::std::memory_order_release);
+          }
+        }
       }
-
-      if (src_lane >= 0) {
-        occupy_result = g.shfl(occupy_result, src_lane);
-      }
-    } while (occupy_result == OccupyResult::CONTINUE);
-
-    if (occupy_result == OccupyResult::REFUSED) {
-      if constexpr (SerializeBucket) table->locks[bkt_idx].release(g);
-      continue;
-    }
-
-    g.sync();
-    if ((occupy_result == OccupyResult::OCCUPIED_EMPTY ||
-         occupy_result == OccupyResult::OCCUPIED_RECLAIMED) &&
-        g.thread_rank() == src_lane) {
-      atomicAdd(&(buckets_size[bkt_idx]), 1);
-    }
-
-    copy_vector<V, TILE_SIZE>(g, insert_value, bucket->vectors + key_pos * dim,
-                              dim);
-    g.sync();
-    if (g.thread_rank() == src_lane) {
-      ScoreFunctor::update(bucket, key_pos, scores, key_idx, insert_score,
-                           (occupy_result != OccupyResult::DUPLICATE));
-      bucket->digests(key_pos)[0] = get_digest<K>(insert_key);
-      (bucket->keys(key_pos))
-          ->store(insert_key, ScoreFunctor::UNLOCK_MEM_ORDER);
-    }
-    if constexpr (SerializeBucket) table->locks[bkt_idx].release(g);
+      // All participating tiles finish their bounded attempt before any retry;
+      // completed tiles keep taking part until their warp's contenders finish.
+    } while (ClaimKey ? __any_sync(warp_mask, !done) : !done);
   }
 }
 
 template <typename K, typename V, typename S, int Strategy>
 struct SelectUpsertKernelWithIO {
-  static void execute_kernel(const float& load_factor, const int& block_size,
-                             const size_t bucket_max_size,
-                             const size_t buckets_num, const size_t dim,
-                             cudaStream_t& stream, const size_t& n,
-                             const Table<K, V, S>* __restrict table,
-                             Bucket<K, V, S>* buckets, const K* __restrict keys,
-                             const V* __restrict values,
-                             const S* __restrict scores, const S global_epoch,
-                             bool unique_key = true) {
+  template <bool ClaimKey>
+  static void launch(const float& load_factor, const int& block_size,
+                     const size_t bucket_max_size, const size_t buckets_num,
+                     const size_t dim, cudaStream_t& stream, const size_t& n,
+                     const Table<K, V, S>* __restrict table,
+                     Bucket<K, V, S>* buckets, const K* __restrict keys,
+                     const V* __restrict values, const S* __restrict scores,
+                     const S global_epoch) {
     const int launch_block_size = ((block_size + 31) / 32) * 32;
-    if (!unique_key) {
-      constexpr unsigned int tile_size = 32;
-      const size_t N = n * tile_size;
-      const size_t grid_size = SAFE_GET_GRID_SIZE(N, launch_block_size);
-      upsert_kernel_with_io_core<K, V, S, Strategy, tile_size, true>
-          <<<grid_size, launch_block_size, 0, stream>>>(
-              table, buckets, bucket_max_size, buckets_num, dim, keys, values,
-              scores, global_epoch, N);
-    } else if (load_factor <= 0.5) {
+    if (load_factor <= 0.5) {
       const unsigned int tile_size = 4;
       const size_t N = n * tile_size;
       const size_t grid_size = SAFE_GET_GRID_SIZE(N, launch_block_size);
-      upsert_kernel_with_io_core<K, V, S, Strategy, tile_size>
+      upsert_kernel_with_io_core<K, V, S, Strategy, tile_size, ClaimKey>
           <<<grid_size, launch_block_size, 0, stream>>>(
               table, buckets, bucket_max_size, buckets_num, dim, keys, values,
               scores, global_epoch, N);
@@ -1413,7 +1433,7 @@ struct SelectUpsertKernelWithIO {
       const unsigned int tile_size = 8;
       const size_t N = n * tile_size;
       const size_t grid_size = SAFE_GET_GRID_SIZE(N, launch_block_size);
-      upsert_kernel_with_io_core<K, V, S, Strategy, tile_size>
+      upsert_kernel_with_io_core<K, V, S, Strategy, tile_size, ClaimKey>
           <<<grid_size, launch_block_size, 0, stream>>>(
               table, buckets, bucket_max_size, buckets_num, dim, keys, values,
               scores, global_epoch, N);
@@ -1421,12 +1441,30 @@ struct SelectUpsertKernelWithIO {
       const unsigned int tile_size = 32;
       const size_t N = n * tile_size;
       const size_t grid_size = SAFE_GET_GRID_SIZE(N, launch_block_size);
-      upsert_kernel_with_io_core<K, V, S, Strategy, tile_size>
+      upsert_kernel_with_io_core<K, V, S, Strategy, tile_size, ClaimKey>
           <<<grid_size, launch_block_size, 0, stream>>>(
               table, buckets, bucket_max_size, buckets_num, dim, keys, values,
               scores, global_epoch, N);
     }
     return;
+  }
+  static void execute_kernel(const float& load_factor, const int& block_size,
+                             const size_t bucket_max_size,
+                             const size_t buckets_num, const size_t dim,
+                             cudaStream_t& stream, const size_t& n,
+                             const Table<K, V, S>* table,
+                             Bucket<K, V, S>* buckets, const K* keys,
+                             const V* values, const S* scores,
+                             const S global_epoch, bool unique_key = true) {
+    if (unique_key) {
+      launch<false>(load_factor, block_size, bucket_max_size, buckets_num, dim,
+                    stream, n, table, buckets, keys, values, scores,
+                    global_epoch);
+    } else {
+      launch<true>(load_factor, block_size, bucket_max_size, buckets_num, dim,
+                   stream, n, table, buckets, keys, values, scores,
+                   global_epoch);
+    }
   }
 };
 
