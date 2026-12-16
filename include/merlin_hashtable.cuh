@@ -1283,7 +1283,7 @@ class HashTable : public HashTableBase<K, V, S> {
             load_factor, options_.block_size, options_.max_bucket_size,
             table_->buckets_num, options_.dim, stream, n, d_table_,
             table_->buckets, keys, reinterpret_cast<const value_type*>(values),
-            scores, global_epoch_);
+            scores, global_epoch_, unique_key);
       }
     } else {
       auto sortOp = SortPairOp<uintptr_t, int>();

@@ -91,6 +91,14 @@ The `score_type` must be `uint64_t`. For more detail, please refer to [`class Ev
   - The `insert-like` APIs mean the APIs of `insert_or_assign`, `insert_and_evict`, `find_or_insert`, `accum_or_assign`, and `find_or_insert`. 
   - The `global_epoch` should be maintained by the caller and input as the input parameter of `insert-like` APIs.
 
+For a single-bucket table with values in device memory, pass
+`unique_key=false` to `insert_or_assign` when a batch can repeat keys.
+This path serializes writes to the same bucket until the updated key and
+payload are published. Contention can reduce throughput. If different
+values are supplied for a repeated key, the final writer order is unspecified.
+Use `unique_key=true` only when the batch contains distinct keys.
+Dual-bucket upserts require distinct keys.
+
 ### Configuration Options
 
 It's recommended to keep the default configuration for the options ending with `*`.

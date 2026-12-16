@@ -1289,7 +1289,8 @@ struct KernelSelector_Upsert {
   }  // End function
 };
 
-template <class K, class V, class S, int Strategy, uint32_t TILE_SIZE = 4>
+template <class K, class V, class S, int Strategy, uint32_t TILE_SIZE = 4,
+          bool SerializeBucket = false>
 __global__ void upsert_kernel_with_io_core(
     const Table<K, V, S>* __restrict table, Bucket<K, V, S>* buckets,
     const size_t bucket_max_size, const size_t buckets_num, const size_t dim,
@@ -1323,6 +1324,14 @@ __global__ void upsert_kernel_with_io_core(
     Bucket<K, V, S>* bucket = get_key_position<K>(
         buckets, insert_key, bkt_idx, start_idx, buckets_num, bucket_max_size);
 
+    // With repeated input keys, two misses can choose different victims.
+    // Serialize lookup through publication so a later contender sees the
+    // newly published key. Use a full warp to avoid sibling tiles spinning
+    // while the owner waits to reconverge.
+    if constexpr (SerializeBucket) {
+      static_assert(TILE_SIZE == 32);
+      table->locks[bkt_idx].acquire(g);
+    }
     OccupyResult occupy_result{OccupyResult::INITIAL};
     const int bucket_size = g.shfl(
         g.thread_rank() == 0 ? atomicAdd(buckets_size + bkt_idx, 0) : 0, 0);
@@ -1346,6 +1355,7 @@ __global__ void upsert_kernel_with_io_core(
     } while (occupy_result == OccupyResult::CONTINUE);
 
     if (occupy_result == OccupyResult::REFUSED) {
+      if constexpr (SerializeBucket) table->locks[bkt_idx].release(g);
       continue;
     }
 
@@ -1366,6 +1376,7 @@ __global__ void upsert_kernel_with_io_core(
       (bucket->keys(key_pos))
           ->store(insert_key, ScoreFunctor::UNLOCK_MEM_ORDER);
     }
+    if constexpr (SerializeBucket) table->locks[bkt_idx].release(g);
   }
 }
 
@@ -1378,9 +1389,18 @@ struct SelectUpsertKernelWithIO {
                              const Table<K, V, S>* __restrict table,
                              Bucket<K, V, S>* buckets, const K* __restrict keys,
                              const V* __restrict values,
-                             const S* __restrict scores, const S global_epoch) {
+                             const S* __restrict scores, const S global_epoch,
+                             bool unique_key = true) {
     const int launch_block_size = ((block_size + 31) / 32) * 32;
-    if (load_factor <= 0.5) {
+    if (!unique_key) {
+      constexpr unsigned int tile_size = 32;
+      const size_t N = n * tile_size;
+      const size_t grid_size = SAFE_GET_GRID_SIZE(N, launch_block_size);
+      upsert_kernel_with_io_core<K, V, S, Strategy, tile_size, true>
+          <<<grid_size, launch_block_size, 0, stream>>>(
+              table, buckets, bucket_max_size, buckets_num, dim, keys, values,
+              scores, global_epoch, N);
+    } else if (load_factor <= 0.5) {
       const unsigned int tile_size = 4;
       const size_t N = n * tile_size;
       const size_t grid_size = SAFE_GET_GRID_SIZE(N, launch_block_size);

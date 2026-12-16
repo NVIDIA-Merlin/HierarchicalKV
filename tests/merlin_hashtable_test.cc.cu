@@ -4122,3 +4122,65 @@ TEST(MerlinHashTableTest, test_insert_or_assign_values_check) {
   // TODO(rhdong): Add back when diff error issue fixed in hybrid mode.
   test_insert_or_assign_values_check(0);
 }
+
+TEST(MerlinHashTableTest, RepeatedKeyHasOneSlotAfterEviction) {
+  using Table = nv::merlin::HashTable<K, V, S, EvictStrategy::kLru>;
+  TableOptions options;
+  constexpr size_t slots = 8192;
+  constexpr size_t width = 32;
+  options.init_capacity = options.max_capacity = slots;
+  options.max_bucket_size = 128;
+  options.dim = width;
+  options.max_hbm_for_vectors = slots * width * sizeof(V);
+  Table table;
+  table.init(options);
+
+  // Force evictions, then submit each new key twice alongside other keys
+  // that compete for victims. Each pair carries identical values so the
+  // test does not depend on writer order or the choice of victim.
+  K* keys;
+  V* values;
+  S* scores;
+  CUDA_CHECK(cudaMalloc(&keys, slots * sizeof(K)));
+  CUDA_CHECK(cudaMalloc(&values, slots * width * sizeof(V)));
+  CUDA_CHECK(cudaMalloc(&scores, slots * sizeof(S)));
+  std::vector<K> host_keys(slots);
+  std::vector<V> host_values(slots * width);
+  for (size_t round = 0; round <= 8; ++round) {
+    const K first = 1 + round * slots;
+    for (size_t i = 0; i < slots; ++i) {
+      host_keys[i] = first + (round == 0 ? i : i / 2);
+      for (size_t j = 0; j < width; ++j) {
+        host_values[i * width + j] = static_cast<V>(host_keys[i] * width + j);
+      }
+    }
+    CUDA_CHECK(cudaMemcpy(keys, host_keys.data(), slots * sizeof(K),
+                          cudaMemcpyHostToDevice));
+    CUDA_CHECK(cudaMemcpy(values, host_values.data(), slots * width * sizeof(V),
+                          cudaMemcpyHostToDevice));
+    table.insert_or_assign(slots, keys, values, nullptr, 0, round == 0);
+    CUDA_CHECK(cudaDeviceSynchronize());
+    const auto count = table.export_batch(slots, 0, keys, values, scores, 0);
+    EXPECT_EQ(count, table.size(0));
+    EXPECT_GT(count, 0u);
+    EXPECT_LE(count, slots);
+    if (HasFailure()) break;
+    CUDA_CHECK(cudaMemcpy(host_keys.data(), keys, slots * sizeof(K),
+                          cudaMemcpyDeviceToHost));
+    CUDA_CHECK(cudaMemcpy(host_values.data(), values, slots * width * sizeof(V),
+                          cudaMemcpyDeviceToHost));
+    std::unordered_set<K> resident(host_keys.begin(),
+                                   host_keys.begin() + count);
+    EXPECT_EQ(resident.size(), count) << "round " << round;
+    if (HasFailure()) break;
+    for (size_t i = 0; i < count; ++i) {
+      for (size_t j = 0; j < width; ++j) {
+        EXPECT_EQ(host_values[i * width + j],
+                  static_cast<V>(host_keys[i] * width + j));
+      }
+    }
+  }
+  CUDA_CHECK(cudaFree(keys));
+  CUDA_CHECK(cudaFree(values));
+  CUDA_CHECK(cudaFree(scores));
+}
