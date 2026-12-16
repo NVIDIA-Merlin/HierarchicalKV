@@ -93,8 +93,9 @@ The `score_type` must be `uint64_t`. For more detail, please refer to [`class Ev
 
 For a single-bucket table with values in device memory, pass
 `unique_key=false` to `insert_or_assign` when a batch can repeat keys.
-This path serializes writes to the same bucket until the updated key and
-payload are published. Contention can reduce throughput. If different
+This path coordinates repeated keys with independent fingerprint claims and
+per-slot CAS until the updated key and payload are published. Fingerprint
+collisions and contention can reduce throughput. If different
 values are supplied for a repeated key, the final writer order is unspecified.
 Use `unique_key=true` only when the batch contains distinct keys.
 Dual-bucket upserts require distinct keys.
