@@ -812,7 +812,8 @@ __device__ __forceinline__ OccupyResult find_without_lock(
   return OccupyResult::CONTINUE;
 }
 
-template <class K, class V, class S, uint32_t TILE_SIZE = 4>
+template <class K, class V, class S, uint32_t TILE_SIZE = 4,
+          bool RetryLocked = false>
 __device__ __inline__ OccupyResult find_and_lock_when_vacant(
     cg::thread_block_tile<TILE_SIZE> g, Bucket<K, V, S>* __restrict__ bucket,
     const K desired_key, const S desired_score, K& evicted_key,
@@ -851,7 +852,10 @@ __device__ __inline__ OccupyResult find_and_lock_when_vacant(
         return OccupyResult::DUPLICATE;
       }
       vote = g.ballot(expected_key == static_cast<K>(LOCKED_KEY));
-      if (vote) continue;
+      if (vote) {
+        if constexpr (RetryLocked) return OccupyResult::CONTINUE;
+        continue;
+      }
       vote = g.ballot(expected_key == static_cast<K>(EMPTY_KEY));
       if (vote) break;
     } while (vote != 0);
@@ -947,7 +951,7 @@ __device__ __inline__ OccupyResult find_and_lock_when_vacant(
 
 template <class K, class V, class S, uint32_t TILE_SIZE,
           cuda::std::memory_order LOCK_MEM_ORDER,
-          cuda::std::memory_order UNLOCK_MEM_ORDER>
+          cuda::std::memory_order UNLOCK_MEM_ORDER, bool RetryLocked = false>
 __device__ __forceinline__ OccupyResult find_and_lock_when_full(
     cg::thread_block_tile<TILE_SIZE> g, Bucket<K, V, S>* __restrict__ bucket,
     const K desired_key, const S desired_score, K& evicted_key,
@@ -986,6 +990,9 @@ __device__ __forceinline__ OccupyResult find_and_lock_when_full(
         return OccupyResult::DUPLICATE;
       }
       vote = g.ballot(expected_key == static_cast<K>(LOCKED_KEY));
+      if constexpr (RetryLocked) {
+        if (vote) return OccupyResult::CONTINUE;
+      }
     } while (vote != 0);
   }
 
@@ -996,10 +1003,18 @@ __device__ __forceinline__ OccupyResult find_and_lock_when_full(
     // Step 2: record min score location.
     temp_min_score_val =
         bucket->scores(key_pos)->load(cuda::std::memory_order_relaxed);
+    if constexpr (RetryLocked) {
+      expected_key = bucket->keys(key_pos)->load(LOCK_MEM_ORDER);
+      if (g.any(expected_key == static_cast<K>(LOCKED_KEY))) {
+        return OccupyResult::CONTINUE;
+      }
+    }
     if (temp_min_score_val < local_min_score_val) {
-      while ((expected_key = bucket->keys(key_pos)->load(LOCK_MEM_ORDER)) ==
-             static_cast<K>(LOCKED_KEY)) {
-      };
+      if constexpr (!RetryLocked) {
+        while ((expected_key = bucket->keys(key_pos)->load(LOCK_MEM_ORDER)) ==
+               static_cast<K>(LOCKED_KEY)) {
+        };
+      }
       local_min_score_key = expected_key;
       local_min_score_val = temp_min_score_val;
       local_min_score_pos = key_pos;
