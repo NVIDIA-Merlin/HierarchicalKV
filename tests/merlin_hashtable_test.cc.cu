@@ -4203,7 +4203,7 @@ void check_repeated_keys_with_reserved_tail() {
   std::vector<V> host_values(n * width);
   S expected_sum = 0;
   for (size_t i = 0; i < n; ++i) {
-    if (i % 7 == 0) host_keys[i] = nv::merlin::DEFAULT_EMPTY_KEY;
+    if (i % 7 == 0) host_keys[i] = nv::merlin::EMPTY_KEY_CPU;
     host_scores[i] = i + 1;
     if (host_keys[i] == 1) expected_sum += host_scores[i];
     for (size_t j = 0; j < width; ++j) {
