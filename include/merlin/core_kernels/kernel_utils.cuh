@@ -841,10 +841,22 @@ __device__ __inline__ OccupyResult find_and_lock_when_vacant(
 
     // Step 1: try find and lock the desired_key.
     do {
-      expected_key = desired_key;
-      result = current_key->compare_exchange_strong(
-          expected_key, static_cast<K>(LOCKED_KEY),
-          cuda::std::memory_order_acquire, cuda::std::memory_order_relaxed);
+      if constexpr (RetryLocked) {
+        // A nonmatching CAS has relaxed load semantics. Avoid its RMW
+        // transaction; matching keys still acquire the original slot lock.
+        expected_key = current_key->load(cuda::std::memory_order_relaxed);
+        result = false;
+        if (expected_key == desired_key) {
+          result = current_key->compare_exchange_strong(
+              expected_key, static_cast<K>(LOCKED_KEY),
+              cuda::std::memory_order_acquire, cuda::std::memory_order_relaxed);
+        }
+      } else {
+        expected_key = desired_key;
+        result = current_key->compare_exchange_strong(
+            expected_key, static_cast<K>(LOCKED_KEY),
+            cuda::std::memory_order_acquire, cuda::std::memory_order_relaxed);
+      }
       vote = g.ballot(result);
       if (vote) {
         src_lane = __ffs(vote) - 1;
@@ -971,31 +983,73 @@ __device__ __forceinline__ OccupyResult find_and_lock_when_full(
   unsigned vote = 0;
   bool result = false;
 
-  for (uint32_t tile_offset = 0; tile_offset < bucket_max_size;
-       tile_offset += TILE_SIZE) {
-    key_pos = (start_idx + tile_offset + g.thread_rank()) % bucket_max_size;
-
-    current_key = bucket->keys(key_pos);
-
-    // Step 1: try find and lock the desired_key.
-    do {
-      expected_key = desired_key;
-      result = current_key->compare_exchange_strong(
-          expected_key, static_cast<K>(LOCKED_KEY), LOCK_MEM_ORDER,
-          cuda::std::memory_order_relaxed);
-      vote = g.ballot(result);
-      if (vote) {
-        src_lane = __ffs(vote) - 1;
-        key_pos = g.shfl(key_pos, src_lane);
+  if constexpr (RetryLocked) {
+    int match_pos = -1;
+    bool saw_locked = false;
+    // Read-only probes are batched before collective decisions. Matching
+    // ownership is still obtained by the original strong acquire CAS.
+    for (uint32_t off = 0; off < bucket_max_size; off += TILE_SIZE) {
+      int pos = int((start_idx + off + g.thread_rank()) % bucket_max_size);
+      K observed = bucket->keys(pos)->load(cuda::std::memory_order_relaxed);
+      if (observed == desired_key && match_pos < 0) match_pos = pos;
+      saw_locked |= observed == static_cast<K>(LOCKED_KEY);
+    }
+    unsigned matches = g.ballot(match_pos >= 0);
+    if (matches) {
+      src_lane = __ffs(matches) - 1;
+      bool acquired = false;
+      K actual = desired_key;
+      if (g.thread_rank() == src_lane)
+        acquired = bucket->keys(match_pos)->compare_exchange_strong(
+            actual, static_cast<K>(LOCKED_KEY), LOCK_MEM_ORDER,
+            cuda::std::memory_order_relaxed);
+      acquired = g.shfl(acquired, src_lane);
+      if (acquired) {
+        key_pos = g.shfl(match_pos, src_lane);
         return OccupyResult::DUPLICATE;
       }
-      vote = g.ballot(expected_key == static_cast<K>(LOCKED_KEY));
-      if constexpr (RetryLocked) {
-        if (vote) return OccupyResult::CONTINUE;
-      }
-    } while (vote != 0);
-  }
+      saw_locked |= actual == static_cast<K>(LOCKED_KEY);
+    }
+    if (g.any(saw_locked)) return OccupyResult::CONTINUE;
+  } else {
+    for (uint32_t tile_offset = 0; tile_offset < bucket_max_size;
+         tile_offset += TILE_SIZE) {
+      key_pos = (start_idx + tile_offset + g.thread_rank()) % bucket_max_size;
 
+      current_key = bucket->keys(key_pos);
+
+      // Step 1: try find and lock the desired_key.
+      do {
+        if constexpr (RetryLocked) {
+          // A nonmatching CAS has relaxed load semantics. Avoid its RMW
+          // transaction; matching keys still acquire the original slot lock.
+          expected_key = current_key->load(cuda::std::memory_order_relaxed);
+          result = false;
+          if (expected_key == desired_key) {
+            result = current_key->compare_exchange_strong(
+                expected_key, static_cast<K>(LOCKED_KEY), LOCK_MEM_ORDER,
+                cuda::std::memory_order_relaxed);
+          }
+        } else {
+          expected_key = desired_key;
+          result = current_key->compare_exchange_strong(
+              expected_key, static_cast<K>(LOCKED_KEY), LOCK_MEM_ORDER,
+              cuda::std::memory_order_relaxed);
+        }
+        vote = g.ballot(result);
+        if (vote) {
+          src_lane = __ffs(vote) - 1;
+          key_pos = g.shfl(key_pos, src_lane);
+          return OccupyResult::DUPLICATE;
+        }
+        vote = g.ballot(expected_key == static_cast<K>(LOCKED_KEY));
+        if constexpr (RetryLocked) {
+          if (vote) return OccupyResult::CONTINUE;
+        }
+      } while (vote != 0);
+    }
+  }
+  bool min_saw_locked = false;
   for (uint32_t tile_offset = 0; tile_offset < bucket_max_size;
        tile_offset += TILE_SIZE) {
     key_pos = (start_idx + tile_offset + g.thread_rank()) % bucket_max_size;
@@ -1004,12 +1058,14 @@ __device__ __forceinline__ OccupyResult find_and_lock_when_full(
     temp_min_score_val =
         bucket->scores(key_pos)->load(cuda::std::memory_order_relaxed);
     if constexpr (RetryLocked) {
-      expected_key = bucket->keys(key_pos)->load(LOCK_MEM_ORDER);
-      if (g.any(expected_key == static_cast<K>(LOCKED_KEY))) {
-        return OccupyResult::CONTINUE;
-      }
+      // This probe consumes no protected payload. A later successful
+      // victim CAS still acquires before revalidation/RMW/write.
+      expected_key =
+          bucket->keys(key_pos)->load(cuda::std::memory_order_relaxed);
+      min_saw_locked |= expected_key == static_cast<K>(LOCKED_KEY);
     }
-    if (temp_min_score_val < local_min_score_val) {
+    if ((RetryLocked && local_min_score_pos < 0) ||
+        temp_min_score_val < local_min_score_val) {
       if constexpr (!RetryLocked) {
         while ((expected_key = bucket->keys(key_pos)->load(LOCK_MEM_ORDER)) ==
                static_cast<K>(LOCKED_KEY)) {
@@ -1020,6 +1076,9 @@ __device__ __forceinline__ OccupyResult find_and_lock_when_full(
       local_min_score_pos = key_pos;
     }
   }
+
+  if constexpr (RetryLocked)
+    if (g.any(min_saw_locked)) return OccupyResult::CONTINUE;
 
   // Step 3: insert by evicting some one.
   const S global_min_score_val =
@@ -1097,7 +1156,8 @@ __device__ __forceinline__ OccupyResult find_and_lock_for_update(
   return OccupyResult::REFUSED;
 }
 
-template <class K, class V, class S, uint32_t TILE_SIZE>
+template <class K, class V, class S, uint32_t TILE_SIZE,
+          bool CompareAfterLoad = false>
 __device__ __forceinline__ OccupyResult try_find_and_lock_for_update(
     cg::thread_block_tile<TILE_SIZE> g, Bucket<K, V, S>* __restrict__ bucket,
     const K desired_key, const size_t start_idx, int& key_pos, int& src_lane,
@@ -1119,10 +1179,20 @@ __device__ __forceinline__ OccupyResult try_find_and_lock_for_update(
 
     // Step 1: try find and lock the desired_key.
     {
-      expected_key = desired_key;
-      result = current_key->compare_exchange_strong(
-          expected_key, static_cast<K>(LOCKED_KEY),
-          cuda::std::memory_order_acquire, cuda::std::memory_order_relaxed);
+      if constexpr (CompareAfterLoad) {
+        expected_key = current_key->load(cuda::std::memory_order_relaxed);
+        result = false;
+        if (expected_key == desired_key) {
+          result = current_key->compare_exchange_strong(
+              expected_key, static_cast<K>(LOCKED_KEY),
+              cuda::std::memory_order_acquire, cuda::std::memory_order_relaxed);
+        }
+      } else {
+        expected_key = desired_key;
+        result = current_key->compare_exchange_strong(
+            expected_key, static_cast<K>(LOCKED_KEY),
+            cuda::std::memory_order_acquire, cuda::std::memory_order_relaxed);
+      }
       vote = g.ballot(result);
       if (vote) {
         src_lane = __ffs(vote) - 1;

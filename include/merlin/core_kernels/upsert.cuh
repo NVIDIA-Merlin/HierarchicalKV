@@ -16,6 +16,7 @@
 
 #pragma once
 
+#include "fast_bucket_div.cuh"
 #include "kernel_utils.cuh"
 
 namespace nv {
@@ -1290,12 +1291,15 @@ struct KernelSelector_Upsert {
 };
 
 template <class K, class V, class S, int Strategy, uint32_t TILE_SIZE = 4,
-          bool ClaimKey = false>
+          bool ClaimKey = false, uint32_t FixedBucketCapacity = 0>
 __global__ void upsert_kernel_with_io_core(
     const Table<K, V, S>* __restrict table, Bucket<K, V, S>* buckets,
-    const size_t bucket_max_size, const size_t buckets_num, const size_t dim,
-    const K* __restrict keys, const V* __restrict values,
-    const S* __restrict scores, const S global_epoch, size_t N) {
+    const size_t bucket_max_size_runtime, const size_t buckets_num,
+    const size_t dim, const K* __restrict keys, const V* __restrict values,
+    const S* __restrict scores, const S global_epoch, size_t N,
+    HkvFastBucketDiv bucket_div) {
+  const size_t bucket_max_size =
+      FixedBucketCapacity ? FixedBucketCapacity : bucket_max_size_runtime;
   auto g = cg::tiled_partition<TILE_SIZE>(cg::this_thread_block());
   int* buckets_size = table->buckets_size;
 
@@ -1321,8 +1325,17 @@ __global__ void upsert_kernel_with_io_core(
     int src_lane = -1;
     K evicted_key;
 
-    Bucket<K, V, S>* bucket = get_key_position<K>(
-        buckets, insert_key, bkt_idx, start_idx, buckets_num, bucket_max_size);
+    Bucket<K, V, S>* bucket = nullptr;
+    if constexpr (FixedBucketCapacity == 128) {
+      const K hashed = Murmur3HashDevice(insert_key);
+      const uint64_t h = static_cast<uint64_t>(hashed);
+      bkt_idx = bucket_div.remainder57(h >> 7);
+      start_idx = h & uint64_t(124);  // same original 4-slot alignment
+      bucket = buckets + bkt_idx;
+    } else {
+      bucket = get_key_position<K>(buckets, insert_key, bkt_idx, start_idx,
+                                   buckets_num, bucket_max_size);
+    }
 
     // Equal keys claim the same fingerprint before lookup through publication.
     // Different fingerprints can proceed in parallel; the original slot CAS
@@ -1411,7 +1424,7 @@ __global__ void upsert_kernel_with_io_core(
 
 template <typename K, typename V, typename S, int Strategy>
 struct SelectUpsertKernelWithIO {
-  template <bool ClaimKey>
+  template <bool ClaimKey, uint32_t FixedBucketCapacity = 0>
   static void launch(const float& load_factor, const int& block_size,
                      const size_t bucket_max_size, const size_t buckets_num,
                      const size_t dim, cudaStream_t& stream, const size_t& n,
@@ -1419,32 +1432,37 @@ struct SelectUpsertKernelWithIO {
                      Bucket<K, V, S>* buckets, const K* __restrict keys,
                      const V* __restrict values, const S* __restrict scores,
                      const S global_epoch) {
+    const HkvFastBucketDiv bucket_div(FixedBucketCapacity == 128 ? buckets_num
+                                                                 : 1);
     const int launch_block_size = ((block_size + 31) / 32) * 32;
     if (load_factor <= 0.5) {
       const unsigned int tile_size = 4;
       const size_t N = n * tile_size;
       const size_t grid_size = SAFE_GET_GRID_SIZE(N, launch_block_size);
-      upsert_kernel_with_io_core<K, V, S, Strategy, tile_size, ClaimKey>
+      upsert_kernel_with_io_core<K, V, S, Strategy, tile_size, ClaimKey,
+                                 FixedBucketCapacity>
           <<<grid_size, launch_block_size, 0, stream>>>(
               table, buckets, bucket_max_size, buckets_num, dim, keys, values,
-              scores, global_epoch, N);
+              scores, global_epoch, N, bucket_div);
 
     } else if (load_factor <= 0.875) {
       const unsigned int tile_size = 8;
       const size_t N = n * tile_size;
       const size_t grid_size = SAFE_GET_GRID_SIZE(N, launch_block_size);
-      upsert_kernel_with_io_core<K, V, S, Strategy, tile_size, ClaimKey>
+      upsert_kernel_with_io_core<K, V, S, Strategy, tile_size, ClaimKey,
+                                 FixedBucketCapacity>
           <<<grid_size, launch_block_size, 0, stream>>>(
               table, buckets, bucket_max_size, buckets_num, dim, keys, values,
-              scores, global_epoch, N);
+              scores, global_epoch, N, bucket_div);
     } else {
       const unsigned int tile_size = 32;
       const size_t N = n * tile_size;
       const size_t grid_size = SAFE_GET_GRID_SIZE(N, launch_block_size);
-      upsert_kernel_with_io_core<K, V, S, Strategy, tile_size, ClaimKey>
+      upsert_kernel_with_io_core<K, V, S, Strategy, tile_size, ClaimKey,
+                                 FixedBucketCapacity>
           <<<grid_size, launch_block_size, 0, stream>>>(
               table, buckets, bucket_max_size, buckets_num, dim, keys, values,
-              scores, global_epoch, N);
+              scores, global_epoch, N, bucket_div);
     }
     return;
   }
@@ -1460,6 +1478,10 @@ struct SelectUpsertKernelWithIO {
       launch<false>(load_factor, block_size, bucket_max_size, buckets_num, dim,
                     stream, n, table, buckets, keys, values, scores,
                     global_epoch);
+    } else if (bucket_max_size == 128) {
+      launch<true, 128>(load_factor, block_size, bucket_max_size, buckets_num,
+                        dim, stream, n, table, buckets, keys, values, scores,
+                        global_epoch);
     } else {
       launch<true>(load_factor, block_size, bucket_max_size, buckets_num, dim,
                    stream, n, table, buckets, keys, values, scores,
