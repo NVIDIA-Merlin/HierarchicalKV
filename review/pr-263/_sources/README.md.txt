@@ -116,9 +116,29 @@ It's recommended to keep the default configuration for the options ending with `
 | __io_block_size*__         | int    | 1024    | The block size for IO CUDA kernels.                   |
 | __device_id*__             | int    | -1      | The ID of device. Managed internally when set to `-1` |
 | __io_by_cpu*__             | bool   | false   | The flag indicating if the CPU handles IO.            |
+| __optimize_low_load_find__ | bool   | false   | Opt in to full-vector lookup specialization for uint64 keys and 32 float values in 128-slot HBM buckets. |
+| __optimize_low_load_metadata__ | bool | false | Opt in to the fixed-layout 8 MiB key-pointer view and an available default-stream L2 access-policy window. |
 | __reserved_key_start_bit__ | int    | 0       | The start bit offset of reserved key in the 64 bit    |
 
 - Fore more details refer to [`struct HashTableOptions`](https://github.com/NVIDIA-Merlin/HierarchicalKV/blob/master/include/merlin_hashtable.cuh#L60).
+
+#### Lookup options
+
+`optimize_low_load_find` selects a four-thread lookup and vectorized copy for
+single-bucket HBM tables with `uint64_t` keys, `float[32]` values, 128-slot
+buckets, and a power-of-two bucket count. Use it for low-load tables; occupancy
+is not estimated automatically. Both lookup options default to `false`.
+
+`optimize_low_load_metadata` adds an 8 MiB key-pointer view for fixed
+128 Mi-slot tables with eight 2 GiB value slices. It requires CUDA 11.7+, API
+locking, an unused default-stream access-policy window, and an existing
+persisting-L2 budget of at least 8 MiB. It uses that budget without increasing
+it. Unsupported configurations and other streams retain the fallback path.
+
+Check `using_low_load_metadata()` after initialization to see whether the view
+is active. `reset_low_load_metadata()` releases it and restores its stream
+policy; destruction does the same while preserving a replacement caller policy.
+Coordinate cache hints with other work sharing the CUDA context.
 
 #### Reserved Keys
 - By default, the keys of `0xFFFFFFFFFFFFFFFD`, `0xFFFFFFFFFFFFFFFE`, and `0xFFFFFFFFFFFFFFFF` are reserved for internal using.

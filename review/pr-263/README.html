@@ -304,6 +304,16 @@ Dual-bucket upserts require distinct keys.</p>
 <td class="text-left"><p>false</p></td>
 <td class="text-left"><p>The flag indicating if the CPU handles IO.</p></td>
 </tr>
+<tr class="row-even"><td class="text-left"><p><strong>optimize_low_load_find</strong></p></td>
+<td class="text-left"><p>bool</p></td>
+<td class="text-left"><p>false</p></td>
+<td class="text-left"><p>Opt in to full-vector lookup specialization for uint64 keys and 32 float values in 128-slot HBM buckets.</p></td>
+</tr>
+<tr class="row-odd"><td class="text-left"><p><strong>optimize_low_load_metadata</strong></p></td>
+<td class="text-left"><p>bool</p></td>
+<td class="text-left"><p>false</p></td>
+<td class="text-left"><p>Opt in to the fixed-layout 8 MiB key-pointer view and an available default-stream L2 access-policy window.</p></td>
+</tr>
 <tr class="row-even"><td class="text-left"><p><strong>reserved_key_start_bit</strong></p></td>
 <td class="text-left"><p>int</p></td>
 <td class="text-left"><p>0</p></td>
@@ -314,6 +324,22 @@ Dual-bucket upserts require distinct keys.</p>
 <ul class="simple">
 <li><p>Fore more details refer to <a class="reference external" href="https://github.com/NVIDIA-Merlin/HierarchicalKV/blob/master/include/merlin_hashtable.cuh#L60"><code class="docutils literal notranslate"><span class="pre">struct</span> <span class="pre">HashTableOptions</span></code></a>.</p></li>
 </ul>
+<div class="section" id="lookup-options">
+<h4>Lookup options<a class="headerlink" href="#lookup-options" title="Permalink to this headline"></a></h4>
+<p><code class="docutils literal notranslate"><span class="pre">optimize_low_load_find</span></code> selects a four-thread lookup and vectorized copy for
+single-bucket HBM tables with <code class="docutils literal notranslate"><span class="pre">uint64_t</span></code> keys, <code class="docutils literal notranslate"><span class="pre">float[32]</span></code> values, 128-slot
+buckets, and a power-of-two bucket count. Use it for low-load tables; occupancy
+is not estimated automatically. Both lookup options default to <code class="docutils literal notranslate"><span class="pre">false</span></code>.</p>
+<p><code class="docutils literal notranslate"><span class="pre">optimize_low_load_metadata</span></code> adds an 8 MiB key-pointer view for fixed
+128 Mi-slot tables with eight 2 GiB value slices. It requires CUDA 11.7+, API
+locking, an unused default-stream access-policy window, and an existing
+persisting-L2 budget of at least 8 MiB. It uses that budget without increasing
+it. Unsupported configurations and other streams retain the fallback path.</p>
+<p>Check <code class="docutils literal notranslate"><span class="pre">using_low_load_metadata()</span></code> after initialization to see whether the view
+is active. <code class="docutils literal notranslate"><span class="pre">reset_low_load_metadata()</span></code> releases it and restores its stream
+policy; destruction does the same while preserving a replacement caller policy.
+Coordinate cache hints with other work sharing the CUDA context.</p>
+</div>
 <div class="section" id="reserved-keys">
 <h4>Reserved Keys<a class="headerlink" href="#reserved-keys" title="Permalink to this headline"></a></h4>
 <ul class="simple">

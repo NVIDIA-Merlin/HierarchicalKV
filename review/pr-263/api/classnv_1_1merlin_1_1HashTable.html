@@ -423,27 +423,24 @@
 </dd></dl>
 
 <dl class="cpp function">
+<dt id="_CPPv4NK2nv6merlin9HashTable23using_low_load_metadataEv">
+<span id="_CPPv3NK2nv6merlin9HashTable23using_low_load_metadataEv"></span><span id="_CPPv2NK2nv6merlin9HashTable23using_low_load_metadataEv"></span><span id="nv::merlin::HashTable::using_low_load_metadataC"></span><span class="target" id="classnv_1_1merlin_1_1HashTable_1a8b0d68c0a46e124d6e369e909a4b3499"></span><em class="property"><span class="pre">inline</span></em> <span class="pre">bool</span> <code class="sig-name descname"><span class="pre">using_low_load_metadata</span></code><span class="sig-paren">(</span><span class="sig-paren">)</span> <em class="property"><span class="pre">const</span></em> <em class="property"><span class="pre">noexcept</span></em><a class="headerlink" href="#_CPPv4NK2nv6merlin9HashTable23using_low_load_metadataEv" title="Permalink to this definition"></a><br /></dt>
+<dd></dd></dl>
+
+<dl class="cpp function">
+<dt id="_CPPv4NK2nv6merlin9HashTable23low_load_metadata_bytesEv">
+<span id="_CPPv3NK2nv6merlin9HashTable23low_load_metadata_bytesEv"></span><span id="_CPPv2NK2nv6merlin9HashTable23low_load_metadata_bytesEv"></span><span id="nv::merlin::HashTable::low_load_metadata_bytesC"></span><span class="target" id="classnv_1_1merlin_1_1HashTable_1a126d4e5e6e68129df158e8fa9a8304e7"></span><em class="property"><span class="pre">inline</span></em> <span class="pre">size_t</span> <code class="sig-name descname"><span class="pre">low_load_metadata_bytes</span></code><span class="sig-paren">(</span><span class="sig-paren">)</span> <em class="property"><span class="pre">const</span></em> <em class="property"><span class="pre">noexcept</span></em><a class="headerlink" href="#_CPPv4NK2nv6merlin9HashTable23low_load_metadata_bytesEv" title="Permalink to this definition"></a><br /></dt>
+<dd></dd></dl>
+
+<dl class="cpp function">
+<dt id="_CPPv4N2nv6merlin9HashTable23reset_low_load_metadataEv">
+<span id="_CPPv3N2nv6merlin9HashTable23reset_low_load_metadataEv"></span><span id="_CPPv2N2nv6merlin9HashTable23reset_low_load_metadataEv"></span><span id="nv::merlin::HashTable::reset_low_load_metadata"></span><span class="target" id="classnv_1_1merlin_1_1HashTable_1a7e0e4a25eadc86fa8ebda6bf78ca2a25"></span><em class="property"><span class="pre">inline</span></em> <span class="pre">void</span> <code class="sig-name descname"><span class="pre">reset_low_load_metadata</span></code><span class="sig-paren">(</span><span class="sig-paren">)</span><a class="headerlink" href="#_CPPv4N2nv6merlin9HashTable23reset_low_load_metadataEv" title="Permalink to this definition"></a><br /></dt>
+<dd></dd></dl>
+
+<dl class="cpp function">
 <dt id="_CPPv4NK2nv6merlin9HashTable4findEK9size_typePK8key_typeP10value_typePbP10score_type12cudaStream_t">
 <span id="_CPPv3NK2nv6merlin9HashTable4findEK9size_typePK8key_typeP10value_typePbP10score_type12cudaStream_t"></span><span id="_CPPv2NK2nv6merlin9HashTable4findEK9size_typePK8key_typeP10value_typePbP10score_type12cudaStream_t"></span><span id="nv::merlin::HashTable::find__size_typeC.key_typeCP.value_typeP.bP.score_typeP.cudaStream_tC"></span><span class="target" id="classnv_1_1merlin_1_1HashTable_1ab3d3dde21043e03a01577f90c60bf869"></span><em class="property"><span class="pre">inline</span></em> <span class="pre">void</span> <code class="sig-name descname"><span class="pre">find</span></code><span class="sig-paren">(</span><em class="property"><span class="pre">const</span></em> <a class="reference internal" href="#_CPPv4N2nv6merlin9HashTable9size_typeE" title="nv::merlin::HashTable::size_type"><span class="pre">size_type</span></a> <em><span class="pre">n</span></em>, <em class="property"><span class="pre">const</span></em> <a class="reference internal" href="#_CPPv4N2nv6merlin9HashTable8key_typeE" title="nv::merlin::HashTable::key_type"><span class="pre">key_type</span></a> <span class="pre">*</span><em><span class="pre">keys</span></em>, <a class="reference internal" href="#_CPPv4N2nv6merlin9HashTable10value_typeE" title="nv::merlin::HashTable::value_type"><span class="pre">value_type</span></a> <span class="pre">*</span><em><span class="pre">values</span></em>, <span class="pre">bool</span> <span class="pre">*</span><em><span class="pre">founds</span></em>, <a class="reference internal" href="#_CPPv4N2nv6merlin9HashTable10score_typeE" title="nv::merlin::HashTable::score_type"><span class="pre">score_type</span></a> <span class="pre">*</span><em><span class="pre">scores</span></em> <span class="pre">=</span> <span class="pre">nullptr</span>, <span class="pre">cudaStream_t</span> <em><span class="pre">stream</span></em> <span class="pre">=</span> <span class="pre">0</span><span class="sig-paren">)</span> <em class="property"><span class="pre">const</span></em><a class="headerlink" href="#_CPPv4NK2nv6merlin9HashTable4findEK9size_typePK8key_typeP10value_typePbP10score_type12cudaStream_t" title="Permalink to this definition"></a><br /></dt>
-<dd><p>Searches the hash table for the specified keys. </p>
-<div class="admonition note">
-<p class="admonition-title">Note</p>
-<p>When a key is missing, the value in <code class="docutils literal notranslate"><span class="pre">values</span></code> is not changed.</p>
-</div>
-<dl class="field-list simple">
-<dt class="field-odd">Parameters</dt>
-<dd class="field-odd"><ul class="simple">
-<li><p><strong>n</strong> – The number of key-value-score tuples to search. </p></li>
-<li><p><strong>keys</strong> – The keys to search on GPU-accessible memory with shape (n). </p></li>
-<li><p><strong>values</strong> – The values to search on GPU-accessible memory with shape (n, DIM). </p></li>
-<li><p><strong>founds</strong> – The status that indicates if the keys are found on GPU-accessible memory with shape (n). </p></li>
-<li><p><strong>scores</strong> – The scores to search on GPU-accessible memory with shape (n). <p>If <code class="docutils literal notranslate"><span class="pre">scores</span></code> is <code class="docutils literal notranslate"><span class="pre">nullptr</span></code>, the score for each key will not be returned. </p>
-</p></li>
-<li><p><strong>stream</strong> – The CUDA stream that is used to execute the operation. </p></li>
-</ul>
-</dd>
-</dl>
-</dd></dl>
+<dd></dd></dl>
 
 <dl class="cpp function">
 <dt id="_CPPv4NK2nv6merlin9HashTable4findEK9size_typePK8key_typeP10value_typeP8key_typePiPiP10score_type12cudaStream_t">
@@ -549,7 +546,7 @@
 <p>This path preserves the hash table layout and single-bucket search, but it deliberately skips cache-side score maintenance, miss collection, pointer materialization, and eviction/admission semantics. It exists to isolate bucket-search + value-copy cost from the full industrial cache API cost.</p>
 <div class="admonition warning">
 <p class="admonition-title">Warning</p>
-<p>This is not a replacement for <a class="reference internal" href="#classnv_1_1merlin_1_1HashTable_1ab3d3dde21043e03a01577f90c60bf869"><span class="std std-ref">find()</span></a> in online serving/training paths that require score/LRU updates, miss handling, or concurrent cache semantics. </p>
+<p>This is not a replacement for find() in online serving/training paths that require score/LRU updates, miss handling, or concurrent cache semantics. </p>
 </div>
 </dd></dl>
 
