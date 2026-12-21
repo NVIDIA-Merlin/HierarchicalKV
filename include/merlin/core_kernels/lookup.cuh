@@ -994,6 +994,129 @@ __global__ void lookup_kernel_with_io(
   }
 }
 
+// Fixed 128-slot buckets and float32[32] rows. Same probe and miss semantics.
+template <class K, class V, class S, class FF>
+__global__ void lookup_kernel_low_load_fixed(
+    Bucket<K, V, S>* buckets, size_t buckets_num, const K* __restrict keys,
+    V* __restrict values, S* __restrict scores, FF found_functor, size_t n) {
+  constexpr unsigned TILE = 4;
+  auto g = cg::tiled_partition<TILE>(cg::this_thread_block());
+  unsigned rank = g.thread_rank();
+  size_t idx = (size_t(blockIdx.x) * blockDim.x + threadIdx.x) / TILE;
+  if (idx >= n) return;
+  K key = keys[idx];
+  if (IS_RESERVED_KEY<K>(key)) return;
+  K hash = Murmur3HashDevice(key);
+  auto* bucket = buckets + ((hash >> 7) & (buckets_num - 1));
+  unsigned start = static_cast<unsigned>(hash) & 124;
+  int pos = -1;
+  bool found = false;
+#pragma unroll 1
+  for (unsigned off = 0; off < 128; off += TILE) {
+    unsigned p = (start + off + rank) & 127;
+    K expected = bucket->keys(p)->load(cuda::std::memory_order_relaxed);
+    unsigned vote = g.ballot(expected == key);
+    if (vote) {
+      pos = g.shfl(p, __ffs(vote) - 1);
+      found = true;
+      break;
+    }
+    if (g.any(expected == static_cast<K>(EMPTY_KEY))) break;
+  }
+  if (found) {
+    const V* src = bucket->vectors + size_t(pos) * 32;
+    V* dst = values + idx * 32;
+    if ((reinterpret_cast<uintptr_t>(dst) & 15) == 0) {
+      const float4* a = reinterpret_cast<const float4*>(src);
+      float4* b = reinterpret_cast<float4*>(dst);
+      b[rank] = a[rank];
+      b[rank + 4] = a[rank + 4];
+    } else {
+#pragma unroll
+      for (unsigned j = rank; j < 32; j += TILE) dst[j] = src[j];
+    }
+    if (rank == 0 && scores != nullptr)
+      scores[idx] = bucket->scores(pos)->load(cuda::std::memory_order_relaxed);
+  }
+  if (rank == 0) found_functor(idx, key, found);
+}
+
+#if defined(__CUDACC_VER_MAJOR__) && \
+    (__CUDACC_VER_MAJOR__ > 11 ||    \
+     (__CUDACC_VER_MAJOR__ == 11 && __CUDACC_VER_MINOR__ >= 7))
+#define HKV_LOW_LOAD_GRID_CONSTANT __grid_constant__
+#else
+#define HKV_LOW_LOAD_GRID_CONSTANT
+#endif
+
+template <class V>
+struct LowLoadSliceBases {
+  const V* p[8];
+};
+template <class K, class V, class S>
+__global__ void build_low_load_key_view(const Bucket<K, V, S>* buckets,
+                                        unsigned long long* keys_view,
+                                        size_t n) {
+  size_t i = size_t(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (i < n)
+    keys_view[i] = reinterpret_cast<unsigned long long>(buckets[i].keys_);
+}
+template <class K, class V, class S, class FF>
+__global__ void lookup_kernel_low_load_compact(
+    const Bucket<K, V, S>* buckets, size_t buckets_num,
+    const unsigned long long* keys_view,
+    const HKV_LOW_LOAD_GRID_CONSTANT LowLoadSliceBases<V> slices,
+    const K* __restrict keys, V* __restrict values, S* __restrict scores,
+    FF found_functor, size_t n) {
+  auto g = cg::tiled_partition<4>(cg::this_thread_block());
+  unsigned rank = g.thread_rank();
+  size_t idx = (size_t(blockIdx.x) * blockDim.x + threadIdx.x) / 4;
+  if (idx >= n) return;
+  K key = keys[idx];
+  if (IS_RESERVED_KEY<K>(key)) return;
+  K hash = Murmur3HashDevice(key);
+  unsigned bkt = unsigned((hash >> 7) & (buckets_num - 1));
+  unsigned start = unsigned(hash) & 124;
+  AtomicKey<K>* key_ptr;
+  const V* vector_ptr;
+  key_ptr = reinterpret_cast<AtomicKey<K>*>(__ldg(keys_view + bkt));
+  vector_ptr = slices.p[bkt >> 17] + size_t(bkt & 131071) * 4096;
+  int pos = -1;
+  bool found = false;
+#pragma unroll 1
+  for (unsigned off = 0; off < 128; off += 4) {
+    unsigned p = (start + off + rank) & 127;
+    K expected = key_ptr[p].load(cuda::std::memory_order_relaxed);
+    unsigned vote = g.ballot(expected == key);
+    if (vote) {
+      pos = g.shfl(p, __ffs(vote) - 1);
+      found = true;
+      break;
+    }
+    if (g.any(expected == static_cast<K>(EMPTY_KEY))) break;
+  }
+  if (found) {
+    const V* src = vector_ptr + size_t(pos) * 32;
+    V* dst = values + idx * 32;
+    if ((reinterpret_cast<uintptr_t>(dst) & 15) == 0) {
+      const float4* a = reinterpret_cast<const float4*>(src);
+      float4* b = reinterpret_cast<float4*>(dst);
+      float4 x = a[rank], y = a[rank + 4];
+      b[rank] = x;
+      b[rank + 4] = y;
+    } else {
+#pragma unroll
+      for (unsigned j = rank; j < 32; j += 4) dst[j] = src[j];
+    }
+    if (rank == 0 && scores != nullptr)
+      scores[idx] =
+          buckets[bkt].scores(pos)->load(cuda::std::memory_order_relaxed);
+  }
+  if (rank == 0) found_functor(idx, key, found);
+}
+
+#undef HKV_LOW_LOAD_GRID_CONSTANT
+
 template <typename K, typename V, typename S, typename FoundFunctor>
 struct SelectLookupKernelWithIOImpl {
   static void execute_kernel(const float& load_factor, const int& block_size,

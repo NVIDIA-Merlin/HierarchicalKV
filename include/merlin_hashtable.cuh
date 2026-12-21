@@ -135,6 +135,10 @@ struct HashTableOptions {
   int reserved_key_start_bit = 0;       ///< The binary index of reserved key.
   size_t num_of_buckets_per_alloc = 1;  ///< Number of buckets allocated in each
                                         ///< HBM allocation, must be power of 2.
+  bool optimize_low_load_metadata =
+      false;  ///< Fixed-layout 8 MiB metadata view and stream-0 policy.
+  bool optimize_low_load_find =
+      false;             ///< Opt in to dim32 float low-load lookup.
   bool api_lock = true;  ///<  The flag indicating whether to lock the table
                          ///<  once enters the API.
   TableMode table_mode = TableMode::kThroughput;  ///< Table operation mode.
@@ -986,6 +990,7 @@ class HashTable : public HashTableBase<K, V, S> {
     if (initialized_) {
       CUDA_CHECK(cudaDeviceSynchronize());
 
+      release_low_load_metadata();
       initialized_ = false;
       destroy_table<key_type, value_type, score_type>(&table_, allocator_);
       allocator_->free(MemoryType::Device, d_table_);
@@ -1117,6 +1122,7 @@ class HashTable : public HashTableBase<K, V, S> {
     CUDA_CHECK(cudaDeviceSynchronize());
 
     initialized_ = true;
+    initialize_low_load_metadata();
     CudaCheckError();
   }
 
@@ -2395,6 +2401,100 @@ class HashTable : public HashTableBase<K, V, S> {
    * @param stream The CUDA stream that is used to execute the operation.
    *
    */
+ private:
+  unsigned long long* low_load_keys_view_ = nullptr;
+  LowLoadSliceBases<value_type> low_load_slice_bases_{};
+  cudaStreamAttrValue low_load_saved_window_{};
+  bool low_load_window_owned_ = false;
+  std::atomic<bool> low_load_metadata_ready_{false};
+
+  void initialize_low_load_metadata() {
+#if defined(__CUDACC_VER_MAJOR__) && \
+    (__CUDACC_VER_MAJOR__ > 11 ||    \
+     (__CUDACC_VER_MAJOR__ == 11 && __CUDACC_VER_MINOR__ >= 7))
+    if constexpr (std::is_same<key_type, uint64_t>::value &&
+                  std::is_same<value_type, float>::value) {
+      if (!options_.optimize_low_load_metadata ||
+          !options_.optimize_low_load_find || !options_.api_lock ||
+          is_memory_mode() || !is_fast_mode() ||
+          options_.init_capacity != options_.max_capacity ||
+          table_->buckets_num != (1UL << 20) ||
+          table_->bucket_max_size != 128 || table_->dim != 32 ||
+          table_->bytes_per_slice != (2UL << 30) ||
+          table_->num_of_memory_slices != 8)
+        return;
+      const size_t bytes = table_->buckets_num * sizeof(unsigned long long);
+      int device = 0;
+      cudaDeviceProp properties{};
+      CUDA_CHECK(cudaGetDevice(&device));
+      CUDA_CHECK(cudaGetDeviceProperties(&properties, device));
+      if (properties.major < 8 ||
+          size_t(properties.persistingL2CacheMaxSize) < bytes ||
+          size_t(properties.accessPolicyMaxWindowSize) < bytes)
+        return;
+      size_t budget = 0;
+      CUDA_CHECK(cudaDeviceGetLimit(&budget, cudaLimitPersistingL2CacheSize));
+      if (budget < bytes) return;
+      CUDA_CHECK(cudaStreamGetAttribute(
+          0, cudaStreamAttributeAccessPolicyWindow, &low_load_saved_window_));
+      // This opt-in never replaces a caller's existing stream policy.
+      if (low_load_saved_window_.accessPolicyWindow.num_bytes != 0) return;
+      allocator_->alloc(MemoryType::Device,
+                        reinterpret_cast<void**>(&low_load_keys_view_), bytes);
+      for (int i = 0; i < 8; ++i)
+        low_load_slice_bases_.p[i] = table_->slices[i];
+      build_low_load_key_view<<<(table_->buckets_num + 255) / 256, 256>>>(
+          table_->buckets, low_load_keys_view_, table_->buckets_num);
+      CUDA_CHECK(cudaDeviceSynchronize());
+      cudaStreamAttrValue policy{};
+      policy.accessPolicyWindow.base_ptr = low_load_keys_view_;
+      policy.accessPolicyWindow.num_bytes = bytes;
+      policy.accessPolicyWindow.hitRatio = 1.0f;
+      policy.accessPolicyWindow.hitProp = cudaAccessPropertyPersisting;
+      policy.accessPolicyWindow.missProp = cudaAccessPropertyStreaming;
+      CUDA_CHECK(cudaStreamSetAttribute(
+          0, cudaStreamAttributeAccessPolicyWindow, &policy));
+      low_load_window_owned_ = true;
+      low_load_metadata_ready_.store(true, std::memory_order_release);
+    }
+#endif
+  }
+
+  void release_low_load_metadata() {
+    if (low_load_keys_view_ == nullptr) return;
+    low_load_metadata_ready_.store(false, std::memory_order_release);
+    if (low_load_window_owned_) {
+      cudaStreamAttrValue current{};
+      CUDA_CHECK(cudaStreamGetAttribute(
+          0, cudaStreamAttributeAccessPolicyWindow, &current));
+      if (current.accessPolicyWindow.base_ptr == low_load_keys_view_ &&
+          current.accessPolicyWindow.num_bytes == (1UL << 23)) {
+        CUDA_CHECK(cudaStreamSetAttribute(
+            0, cudaStreamAttributeAccessPolicyWindow, &low_load_saved_window_));
+        CUDA_CHECK(cudaCtxResetPersistingL2Cache());
+      }
+    }
+    allocator_->free(MemoryType::Device, low_load_keys_view_);
+    low_load_keys_view_ = nullptr;
+    low_load_window_owned_ = false;
+  }
+
+ public:
+  bool using_low_load_metadata() const noexcept {
+    return low_load_metadata_ready_.load(std::memory_order_acquire);
+  }
+  size_t low_load_metadata_bytes() const noexcept {
+    return using_low_load_metadata() ? (1UL << 23) : 0;
+  }
+  void reset_low_load_metadata() {
+    if (!using_low_load_metadata()) return;
+    std::unique_ptr<update_read_lock> lock_ptr;
+    if (options_.api_lock)
+      lock_ptr = std::make_unique<update_read_lock>(mutex_, cudaStream_t{});
+    CUDA_CHECK(cudaDeviceSynchronize());
+    release_low_load_metadata();
+  }
+
   void find(const size_type n, const key_type* keys,  // (n)
             value_type* values,                       // (n, DIM)
             bool* founds,                             // (n)
@@ -2423,6 +2523,33 @@ class HashTable : public HashTableBase<K, V, S> {
       DualSelector::select_kernel(lookupParams, table_->buckets_size, stream);
       CudaCheckError();
       return;
+    }
+
+    // The opt-in preserves the public API lock, found-mask reset and outputs.
+    // All unsupported layouts and MEMORY_MODE retain their original path.
+    if constexpr (std::is_same<key_type, uint64_t>::value &&
+                  std::is_same<value_type, float>::value) {
+      if (options_.optimize_low_load_find && is_fast_mode() &&
+          options_.max_bucket_size == 128 && options_.dim == 32 &&
+          n <= size_t(std::numeric_limits<uint32_t>::max()) / 4 &&
+          table_->buckets_num > 0 &&
+          (table_->buckets_num & (table_->buckets_num - 1)) == 0) {
+        using FF = FoundFunctorV1<key_type>;
+        if (low_load_keys_view_ != nullptr && stream == 0) {
+          lookup_kernel_low_load_compact<key_type, value_type, score_type, FF>
+              <<<(n * 4 + 127) / 128, 128, 0, stream>>>(
+                  table_->buckets, table_->buckets_num, low_load_keys_view_,
+                  low_load_slice_bases_, keys, values, scores, FF(founds), n);
+          CudaCheckError();
+          return;
+        }
+        lookup_kernel_low_load_fixed<key_type, value_type, score_type, FF>
+            <<<(n * 4 + 127) / 128, 128, 0, stream>>>(
+                table_->buckets, table_->buckets_num, keys, values, scores,
+                FF(founds), n);
+        CudaCheckError();
+        return;
+      }
     }
 
     if (is_fast_mode()) {
