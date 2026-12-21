@@ -837,23 +837,25 @@ struct SelectPipelineLookupKernelWithIO {
     constexpr uint32_t buf_size_v2 = ValueBufConfig::size_pipeline_v2;
 
     uint32_t total_value_size = static_cast<uint32_t>(params.dim * sizeof(V));
+    const uintptr_t alignment =
+        reinterpret_cast<uintptr_t>(params.values) | total_value_size;
 
     if (params.scores == nullptr) {
       using CopyScore = CopyScoreEmpty<S, K, BUCKET_SIZE>;
       if (total_value_size <= buf_size_v1) {
-        if (total_value_size % sizeof(float4) == 0) {
+        if (alignment % sizeof(float4) == 0) {
           using VecV = float4;
           LaunchPipelineLookupV1<K, V, S, CopyScore, VecV,
                                  buf_size_v1>::launch_kernel(params, stream);
-        } else if (total_value_size % sizeof(float2) == 0) {
+        } else if (alignment % sizeof(float2) == 0) {
           using VecV = float2;
           LaunchPipelineLookupV1<K, V, S, CopyScore, VecV,
                                  buf_size_v1>::launch_kernel(params, stream);
-        } else if (total_value_size % sizeof(float) == 0) {
+        } else if (alignment % sizeof(float) == 0) {
           using VecV = float;
           LaunchPipelineLookupV1<K, V, S, CopyScore, VecV,
                                  buf_size_v1>::launch_kernel(params, stream);
-        } else if (total_value_size % sizeof(uint16_t) == 0) {
+        } else if (alignment % sizeof(uint16_t) == 0) {
           using VecV = uint16_t;
           LaunchPipelineLookupV1<K, V, S, CopyScore, VecV,
                                  buf_size_v1>::launch_kernel(params, stream);
@@ -863,19 +865,19 @@ struct SelectPipelineLookupKernelWithIO {
                                  buf_size_v1>::launch_kernel(params, stream);
         }
       } else {
-        if (total_value_size % sizeof(float4) == 0) {
+        if (alignment % sizeof(float4) == 0) {
           using VecV = float4;
           LaunchPipelineLookupV2<K, V, S, CopyScore, VecV,
                                  buf_size_v2>::launch_kernel(params, stream);
-        } else if (total_value_size % sizeof(float2) == 0) {
+        } else if (alignment % sizeof(float2) == 0) {
           using VecV = float2;
           LaunchPipelineLookupV2<K, V, S, CopyScore, VecV,
                                  buf_size_v2>::launch_kernel(params, stream);
-        } else if (total_value_size % sizeof(float) == 0) {
+        } else if (alignment % sizeof(float) == 0) {
           using VecV = float;
           LaunchPipelineLookupV2<K, V, S, CopyScore, VecV,
                                  buf_size_v2>::launch_kernel(params, stream);
-        } else if (total_value_size % sizeof(uint16_t) == 0) {
+        } else if (alignment % sizeof(uint16_t) == 0) {
           using VecV = uint16_t;
           LaunchPipelineLookupV2<K, V, S, CopyScore, VecV,
                                  buf_size_v2>::launch_kernel(params, stream);
@@ -888,19 +890,19 @@ struct SelectPipelineLookupKernelWithIO {
     } else {
       using CopyScore = CopyScoreByPassCache<S, K, BUCKET_SIZE>;
       if (total_value_size <= buf_size_v1) {
-        if (total_value_size % sizeof(float4) == 0) {
+        if (alignment % sizeof(float4) == 0) {
           using VecV = float4;
           LaunchPipelineLookupV1<K, V, S, CopyScore, VecV,
                                  buf_size_v1>::launch_kernel(params, stream);
-        } else if (total_value_size % sizeof(float2) == 0) {
+        } else if (alignment % sizeof(float2) == 0) {
           using VecV = float2;
           LaunchPipelineLookupV1<K, V, S, CopyScore, VecV,
                                  buf_size_v1>::launch_kernel(params, stream);
-        } else if (total_value_size % sizeof(float) == 0) {
+        } else if (alignment % sizeof(float) == 0) {
           using VecV = float;
           LaunchPipelineLookupV1<K, V, S, CopyScore, VecV,
                                  buf_size_v1>::launch_kernel(params, stream);
-        } else if (total_value_size % sizeof(uint16_t) == 0) {
+        } else if (alignment % sizeof(uint16_t) == 0) {
           using VecV = uint16_t;
           LaunchPipelineLookupV1<K, V, S, CopyScore, VecV,
                                  buf_size_v1>::launch_kernel(params, stream);
@@ -910,19 +912,19 @@ struct SelectPipelineLookupKernelWithIO {
                                  buf_size_v1>::launch_kernel(params, stream);
         }
       } else {
-        if (total_value_size % sizeof(float4) == 0) {
+        if (alignment % sizeof(float4) == 0) {
           using VecV = float4;
           LaunchPipelineLookupV2<K, V, S, CopyScore, VecV,
                                  buf_size_v2>::launch_kernel(params, stream);
-        } else if (total_value_size % sizeof(float2) == 0) {
+        } else if (alignment % sizeof(float2) == 0) {
           using VecV = float2;
           LaunchPipelineLookupV2<K, V, S, CopyScore, VecV,
                                  buf_size_v2>::launch_kernel(params, stream);
-        } else if (total_value_size % sizeof(float) == 0) {
+        } else if (alignment % sizeof(float) == 0) {
           using VecV = float;
           LaunchPipelineLookupV2<K, V, S, CopyScore, VecV,
                                  buf_size_v2>::launch_kernel(params, stream);
-        } else if (total_value_size % sizeof(uint16_t) == 0) {
+        } else if (alignment % sizeof(uint16_t) == 0) {
           using VecV = uint16_t;
           LaunchPipelineLookupV2<K, V, S, CopyScore, VecV,
                                  buf_size_v2>::launch_kernel(params, stream);

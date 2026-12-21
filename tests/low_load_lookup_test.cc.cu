@@ -1106,20 +1106,44 @@ TEST(LowLoadLookupTest, BitwiseSpecialRowsAndBothCustomizedScoreWidths) {
 }
 
 TEST(LowLoadLookupTest, EnabledOptionsPreserveNonPowerOfTwoAndNon128Fallbacks) {
-  for (auto shape : {std::pair<size_t, size_t>{384, 128},
-                     std::pair<size_t, size_t>{256, 64}}) {
-    auto o = Options(shape.first);
-    o.max_bucket_size = shape.second;
-    Table<uint64_t, EvictStrategy::kCustomized> t;
-    t.init(o);
-    EXPECT_FALSE(t.using_low_load_metadata());
-    EXPECT_EQ(t.bucket_count(), shape.first / shape.second);
-    Expected<uint64_t> expected;
-    auto keys = Keys(9);
-    PutSpecialRows(t, keys, expected);
-    ASSERT_TRUE(Check(t, Queries(33, keys), 32, expected, 1, 0, true));
-    ExpectUniqueExport(t, t.capacity(), 32, expected);
-  }
+  auto exercise = [](auto score_tag) {
+    using S = decltype(score_tag);
+    for (auto shape : {std::pair<size_t, size_t>{384, 128},
+                       std::pair<size_t, size_t>{512, 128},
+                       std::pair<size_t, size_t>{256, 64}}) {
+      for (bool optimize : {false, true}) {
+        SCOPED_TRACE(::testing::Message()
+                     << "capacity=" << shape.first << " bucket=" << shape.second
+                     << " optimize=" << optimize
+                     << " score_bytes=" << sizeof(S));
+        auto o = Options(shape.first);
+        o.max_bucket_size = shape.second;
+        o.optimize_low_load_find = optimize;
+        o.optimize_low_load_metadata = optimize;
+        Table<uint64_t, EvictStrategy::kCustomized, S> t;
+        t.init(o);
+        EXPECT_FALSE(t.using_low_load_metadata());
+        EXPECT_EQ(t.bucket_count(), shape.first / shape.second);
+        Expected<uint64_t, S> expected;
+        auto keys = Keys(9);
+        PutSpecialRows(t, keys, expected);
+        const auto queries = Queries(33, keys);
+        for (size_t offset :
+             {size_t{0}, size_t{1}, size_t{2}, size_t{3}, size_t{4}}) {
+          SCOPED_TRACE(::testing::Message() << "float_offset=" << offset);
+          for (bool check_scores : {false, true}) {
+            SCOPED_TRACE(::testing::Message()
+                         << "copy_scores=" << check_scores);
+            ASSERT_TRUE(
+                Check(t, queries, 32, expected, offset, 0, check_scores));
+          }
+        }
+        ExpectUniqueExport(t, t.capacity(), 32, expected);
+      }
+    }
+  };
+  ASSERT_NO_FATAL_FAILURE(exercise(uint64_t{}));
+  ASSERT_NO_FATAL_FAILURE(exercise(uint32_t{}));
 }
 
 TEST(LowLoadLookupTest, FullBucketWrappedQueriesRefusalAndLegalVersions) {
