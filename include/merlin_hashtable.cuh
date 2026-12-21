@@ -3655,6 +3655,7 @@ class HashTable : public HashTableBase<K, V, S> {
       const auto old_capacity = capacity();
       while (capacity() < new_capacity &&
              capacity() * 2 <= options_.max_capacity) {
+        release_low_load_metadata();
         double_capacity<key_type, value_type, score_type>(&table_, allocator_);
         CUDA_CHECK(cudaDeviceSynchronize());
         sync_table_configuration();
