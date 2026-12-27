@@ -102,16 +102,14 @@ Program Listing for File merlin_hashtable.cuh
       */
      int reserved_key_start_bit = 0;       
      size_t num_of_buckets_per_alloc = 1;  
-     bool optimize_low_load_metadata =
-         false;  
-     bool optimize_low_load_find =
-         false;             
      bool api_lock = true;  
      TableMode table_mode = TableMode::kThroughput;  
      MemoryPoolOptions
          device_memory_pool;  
      MemoryPoolOptions
          host_memory_pool;  
+     bool optimize_low_load_metadata = false;  
+     bool optimize_low_load_find = false;      
    };
    
    template <class K, class S>
@@ -368,25 +366,30 @@ Program Listing for File merlin_hashtable.cuh
      }
    
      ~HashTable() {
-       if (initialized_) {
-         CUDA_CHECK(cudaDeviceSynchronize());
-   
-         release_low_load_metadata();
-         initialized_ = false;
-         destroy_table<key_type, value_type, score_type>(&table_, allocator_);
-         allocator_->free(MemoryType::Device, d_table_);
-         allocator_->free(MemoryType::Device, cpu_payload_owners_);
-         dev_mem_pool_.reset();
-         host_mem_pool_.reset();
-   
-         CUDA_CHECK(cudaDeviceSynchronize());
-         if (default_allocator_ && allocator_ != nullptr) {
-           delete allocator_;
-         }
-       }
+       if (initialized_) release_table_storage();
      }
    
     private:
+     // The core table and both pools are complete before optional metadata
+     // construction begins. The same teardown also permits retrying failed init.
+     void release_table_storage() {
+       CUDA_CHECK(cudaDeviceSynchronize());
+       release_low_load_metadata();
+       allocator_->free(MemoryType::Device, d_table_);
+       d_table_ = nullptr;
+       allocator_->free(MemoryType::Device, cpu_payload_owners_);
+       cpu_payload_owners_ = nullptr;
+       destroy_table<key_type, value_type, score_type>(&table_, allocator_);
+       table_ = nullptr;
+       dev_mem_pool_.reset();
+       host_mem_pool_.reset();
+       CUDA_CHECK(cudaDeviceSynchronize());
+       if (default_allocator_) delete allocator_;
+       allocator_ = nullptr;
+       thrust_allocator_.set_allocator(nullptr);
+       initialized_ = false;
+     }
+   
      HashTable(const HashTable&) = delete;
      HashTable& operator=(const HashTable&) = delete;
      HashTable(HashTable&&) = delete;
@@ -497,8 +500,13 @@ Program Listing for File merlin_hashtable.cuh
    
        CUDA_CHECK(cudaDeviceSynchronize());
    
+       try {
+         initialize_low_load_metadata();
+       } catch (...) {
+         release_table_storage();
+         throw;
+       }
        initialized_ = true;
-       initialize_low_load_metadata();
        CudaCheckError();
      }
    
@@ -1463,10 +1471,9 @@ Program Listing for File merlin_hashtable.cuh
      }
    
     private:
+     using LookupLayout = LowLoadLookupLayout;
      unsigned long long* low_load_keys_view_ = nullptr;
      LowLoadSliceBases<value_type> low_load_slice_bases_{};
-     cudaStreamAttrValue low_load_saved_window_{};
-     bool low_load_window_owned_ = false;
      std::atomic<bool> low_load_metadata_ready_{false};
    
      void initialize_low_load_metadata() {
@@ -1477,14 +1484,10 @@ Program Listing for File merlin_hashtable.cuh
                      std::is_same<value_type, float>::value) {
          if (!options_.optimize_low_load_metadata ||
              !options_.optimize_low_load_find || !options_.api_lock ||
-             is_memory_mode() || !is_fast_mode() ||
              options_.init_capacity != options_.max_capacity ||
-             table_->buckets_num != (1UL << 20) ||
-             table_->bucket_max_size != 128 || table_->dim != 32 ||
-             table_->bytes_per_slice != (2UL << 30) ||
-             table_->num_of_memory_slices != 8)
+             !LookupLayout::supports_compact(*table_))
            return;
-         const size_t bytes = table_->buckets_num * sizeof(unsigned long long);
+         constexpr size_t bytes = LookupLayout::kViewBytes;
          int device = 0;
          cudaDeviceProp properties{};
          CUDA_CHECK(cudaGetDevice(&device));
@@ -1496,26 +1499,29 @@ Program Listing for File merlin_hashtable.cuh
          size_t budget = 0;
          CUDA_CHECK(cudaDeviceGetLimit(&budget, cudaLimitPersistingL2CacheSize));
          if (budget < bytes) return;
+         cudaStreamAttrValue current{};
          CUDA_CHECK(cudaStreamGetAttribute(
-             0, cudaStreamAttributeAccessPolicyWindow, &low_load_saved_window_));
-         // This opt-in never replaces a caller's existing stream policy.
-         if (low_load_saved_window_.accessPolicyWindow.num_bytes != 0) return;
-         allocator_->alloc(MemoryType::Device,
-                           reinterpret_cast<void**>(&low_load_keys_view_), bytes);
-         for (int i = 0; i < 8; ++i)
+             0, cudaStreamAttributeAccessPolicyWindow, &current));
+         if (current.accessPolicyWindow.num_bytes != 0) return;
+   
+         // Publish only a fully populated view. Other API calls must never see
+         // the temporary allocation if building it fails.
+         void* allocation = nullptr;
+         try {
+           allocator_->alloc(MemoryType::Device, &allocation, bytes);
+           MERLIN_CHECK(allocation != nullptr, "Missing low-load key view");
+           build_low_load_key_view<<<(table_->buckets_num + 255) / 256, 256>>>(
+               table_->buckets, static_cast<unsigned long long*>(allocation),
+               table_->buckets_num);
+           CUDA_CHECK(cudaGetLastError());
+           CUDA_CHECK(cudaDeviceSynchronize());
+         } catch (...) {
+           if (allocation) allocator_->free(MemoryType::Device, allocation);
+           throw;
+         }
+         for (size_t i = 0; i < LookupLayout::kSliceCount; ++i)
            low_load_slice_bases_.p[i] = table_->slices[i];
-         build_low_load_key_view<<<(table_->buckets_num + 255) / 256, 256>>>(
-             table_->buckets, low_load_keys_view_, table_->buckets_num);
-         CUDA_CHECK(cudaDeviceSynchronize());
-         cudaStreamAttrValue policy{};
-         policy.accessPolicyWindow.base_ptr = low_load_keys_view_;
-         policy.accessPolicyWindow.num_bytes = bytes;
-         policy.accessPolicyWindow.hitRatio = 1.0f;
-         policy.accessPolicyWindow.hitProp = cudaAccessPropertyPersisting;
-         policy.accessPolicyWindow.missProp = cudaAccessPropertyStreaming;
-         CUDA_CHECK(cudaStreamSetAttribute(
-             0, cudaStreamAttributeAccessPolicyWindow, &policy));
-         low_load_window_owned_ = true;
+         low_load_keys_view_ = static_cast<unsigned long long*>(allocation);
          low_load_metadata_ready_.store(true, std::memory_order_release);
        }
    #endif
@@ -1524,20 +1530,9 @@ Program Listing for File merlin_hashtable.cuh
      void release_low_load_metadata() {
        if (low_load_keys_view_ == nullptr) return;
        low_load_metadata_ready_.store(false, std::memory_order_release);
-       if (low_load_window_owned_) {
-         cudaStreamAttrValue current{};
-         CUDA_CHECK(cudaStreamGetAttribute(
-             0, cudaStreamAttributeAccessPolicyWindow, &current));
-         if (current.accessPolicyWindow.base_ptr == low_load_keys_view_ &&
-             current.accessPolicyWindow.num_bytes == (1UL << 23)) {
-           CUDA_CHECK(cudaStreamSetAttribute(
-               0, cudaStreamAttributeAccessPolicyWindow, &low_load_saved_window_));
-           CUDA_CHECK(cudaCtxResetPersistingL2Cache());
-         }
-       }
        allocator_->free(MemoryType::Device, low_load_keys_view_);
        low_load_keys_view_ = nullptr;
-       low_load_window_owned_ = false;
+       low_load_slice_bases_ = {};
      }
    
     public:
@@ -1545,7 +1540,7 @@ Program Listing for File merlin_hashtable.cuh
        return low_load_metadata_ready_.load(std::memory_order_acquire);
      }
      size_t low_load_metadata_bytes() const noexcept {
-       return using_low_load_metadata() ? (1UL << 23) : 0;
+       return using_low_load_metadata() ? LookupLayout::kViewBytes : 0;
      }
      void reset_low_load_metadata() {
        if (!using_low_load_metadata()) return;
@@ -1590,24 +1585,48 @@ Program Listing for File merlin_hashtable.cuh
        // All unsupported layouts and MEMORY_MODE retain their original path.
        if constexpr (std::is_same<key_type, uint64_t>::value &&
                      std::is_same<value_type, float>::value) {
-         if (options_.optimize_low_load_find && is_fast_mode() &&
-             options_.max_bucket_size == 128 && options_.dim == 32 &&
-             n <= size_t(std::numeric_limits<uint32_t>::max()) / 4 &&
-             table_->buckets_num > 0 &&
-             (table_->buckets_num & (table_->buckets_num - 1)) == 0) {
+         if (options_.optimize_low_load_find && LookupLayout::supports(*table_) &&
+             n <= size_t(std::numeric_limits<uint32_t>::max()) /
+                      LookupLayout::kTile) {
            using FF = FoundFunctorV1<key_type>;
+           constexpr unsigned block = LookupLayout::kBlock;
+           const unsigned grid = (n * LookupLayout::kTile + block - 1) / block;
            if (low_load_keys_view_ != nullptr && stream == 0) {
+   #if CUDART_VERSION >= 11080
+             // A launch attribute cannot leave a dangling stream window when the
+             // table is destroyed from a different host thread under PTDS.
+             cudaLaunchAttribute hint{};
+             hint.id = cudaLaunchAttributeAccessPolicyWindow;
+             auto& window = hint.val.accessPolicyWindow;
+             window.base_ptr = low_load_keys_view_;
+             window.num_bytes = LookupLayout::kViewBytes;
+             window.hitRatio = 1.0f;
+             window.hitProp = cudaAccessPropertyPersisting;
+             window.missProp = cudaAccessPropertyStreaming;
+             cudaLaunchConfig_t config{};
+             config.gridDim = grid;
+             config.blockDim = block;
+             config.stream = stream;
+             config.attrs = &hint;
+             config.numAttrs = 1;
+             CUDA_CHECK(cudaLaunchKernelEx(
+                 &config,
+                 lookup_kernel_low_load_compact<key_type, value_type, score_type,
+                                                FF>,
+                 table_->buckets, table_->buckets_num, low_load_keys_view_,
+                 low_load_slice_bases_, keys, values, scores, FF(founds), n));
+   #else
              lookup_kernel_low_load_compact<key_type, value_type, score_type, FF>
-                 <<<(n * 4 + 127) / 128, 128, 0, stream>>>(
+                 <<<grid, block, 0, stream>>>(
                      table_->buckets, table_->buckets_num, low_load_keys_view_,
                      low_load_slice_bases_, keys, values, scores, FF(founds), n);
+   #endif
              CudaCheckError();
              return;
            }
            lookup_kernel_low_load_fixed<key_type, value_type, score_type, FF>
-               <<<(n * 4 + 127) / 128, 128, 0, stream>>>(
-                   table_->buckets, table_->buckets_num, keys, values, scores,
-                   FF(founds), n);
+               <<<grid, block, 0, stream>>>(table_->buckets, table_->buckets_num,
+                                            keys, values, scores, FF(founds), n);
            CudaCheckError();
            return;
          }
