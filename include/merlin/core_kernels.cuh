@@ -19,6 +19,7 @@
 #include <cstdint>
 #include <cub/cub.cuh>
 #include <cuda/std/functional>
+#include <type_traits>
 #include "allocator.cuh"
 #include "core_kernels/accum_or_assign.cuh"
 #include "core_kernels/contains.cuh"
@@ -315,6 +316,64 @@ size_t get_slice_size(Table<K, V, S>** table) {
   return std::max(min_slice_size, slice_size);
 }
 
+template <class Claim>
+__global__ void create_upsert_claims(Claim* claims, size_t count) {
+  for (size_t i = size_t(blockIdx.x) * blockDim.x + threadIdx.x; i < count;
+       i += size_t(gridDim.x) * blockDim.x) {
+    new (claims + i) Claim(0u);
+  }
+}
+
+// Keep the counters and claims in separate arrays sharing one allocation.
+// Growth runs after outstanding upserts drain. Only counters need copying.
+// Construct fresh atomics before replacing the old allocation.
+template <class K, class V, class S>
+void resize_bucket_state(Table<K, V, S>* table, BaseAllocator* allocator,
+                         size_t old_count, size_t count) {
+  using Claim = AtomicPos<uint32_t>;
+  static_assert(sizeof(Claim) == 4 && alignof(Claim) <= alignof(int));
+  static_assert(std::is_trivially_destructible<Claim>::value);
+  MERLIN_CHECK(count > old_count && table->dim > 0,
+               "Bucket state requires growth and a positive vector dimension.");
+  const size_t new_slots = (count - old_count) * table->bucket_max_size;
+  const bool need_claims =
+      !table->dual_bucket_mode && table->is_pure_hbm &&
+      new_slots <= table->remaining_hbm_for_vectors / sizeof(V) / table->dim;
+  const size_t bytes =
+      count * (sizeof(int) + (need_claims ? sizeof(Claim) : 0));
+  void* storage = nullptr;
+  allocator->alloc(MemoryType::Device, &storage, bytes);
+  MERLIN_CHECK(storage != nullptr, "Failed to allocate bucket state.");
+  auto* sizes = static_cast<int*>(storage);
+  Claim* claims = nullptr;
+  try {
+    MERLIN_CHECK(reinterpret_cast<uintptr_t>(storage) % alignof(int) == 0,
+                 "Misaligned bucket state allocation.");
+    if (old_count != 0) {
+      CUDA_CHECK(cudaMemcpy(sizes, table->buckets_size, old_count * sizeof(int),
+                            cudaMemcpyDefault));
+    }
+    CUDA_CHECK(
+        cudaMemset(sizes + old_count, 0, (count - old_count) * sizeof(int)));
+    if (need_claims) {
+      claims = reinterpret_cast<Claim*>(sizes + count);
+      constexpr int threads = 256;
+      create_upsert_claims<<<SAFE_GET_GRID_SIZE(count, threads), threads>>>(
+          claims, count);
+      CUDA_CHECK(cudaGetLastError());
+    }
+    CUDA_CHECK(cudaDeviceSynchronize());
+  } catch (...) {
+    allocator->free(MemoryType::Device, storage);
+    throw;
+  }
+  if (table->buckets_size) {
+    allocator->free(MemoryType::Device, table->buckets_size);
+  }
+  table->buckets_size = sizes;
+  table->upsert_claims = claims;
+}
+
 /* Initialize a Table struct.
 
    K: The key type
@@ -363,15 +422,18 @@ void create_table(Table<K, V, S>** table, BaseAllocator* allocator,
   (*table)->remaining_hbm_for_vectors = (*table)->max_hbm_for_vectors;
   (*table)->primary = primary;
 
+  try {
+    resize_bucket_state(*table, allocator, 0, (*table)->buckets_num);
+  } catch (...) {
+    allocator->free(MemoryType::Host, *table);
+    *table = nullptr;
+    throw;
+  }
+
   allocator->alloc(MemoryType::Device, (void**)&((*table)->locks),
                    (*table)->buckets_num * sizeof(Mutex));
   CUDA_CHECK(
       cudaMemset((*table)->locks, 0, (*table)->buckets_num * sizeof(Mutex)));
-
-  allocator->alloc(MemoryType::Device, (void**)&((*table)->buckets_size),
-                   (*table)->buckets_num * sizeof(int));
-  CUDA_CHECK(cudaMemset((*table)->buckets_size, 0,
-                        (*table)->buckets_num * sizeof(int)));
 
   allocator->alloc(MemoryType::Device, (void**)&((*table)->buckets),
                    (*table)->buckets_num * sizeof(Bucket<K, V, S>));
@@ -386,10 +448,10 @@ void create_table(Table<K, V, S>** table, BaseAllocator* allocator,
  * rehash_kernel. */
 template <class K, class V, class S>
 void double_capacity(Table<K, V, S>** table, BaseAllocator* allocator) {
+  resize_bucket_state(*table, allocator, (*table)->buckets_num,
+                      (*table)->buckets_num * 2);
   realloc<Mutex*>(&((*table)->locks), (*table)->buckets_num * sizeof(Mutex),
                   (*table)->buckets_num * sizeof(Mutex) * 2, allocator);
-  realloc<int*>(&((*table)->buckets_size), (*table)->buckets_num * sizeof(int),
-                (*table)->buckets_num * sizeof(int) * 2, allocator);
 
   realloc<Bucket<K, V, S>*>(
       &((*table)->buckets), (*table)->buckets_num * sizeof(Bucket<K, V, S>),

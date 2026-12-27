@@ -15,6 +15,7 @@
 #include <limits>
 #include <memory>
 #include <mutex>
+#include <new>
 #include <numeric>
 #include <random>
 #include <stdexcept>
@@ -113,7 +114,6 @@ struct RestoreWindow {
     CUDA_CHECK(cudaDeviceSynchronize());
     CUDA_CHECK(cudaStreamSetAttribute(0, cudaStreamAttributeAccessPolicyWindow,
                                       &saved));
-    CUDA_CHECK(cudaCtxResetPersistingL2Cache());
   }
 };
 
@@ -173,7 +173,6 @@ struct MetadataContext {
     CUDA_CHECK(cudaDeviceSynchronize());
     CUDA_CHECK(cudaStreamSetAttribute(0, cudaStreamAttributeAccessPolicyWindow,
                                       &saved->window));
-    CUDA_CHECK(cudaCtxResetPersistingL2Cache());
     CUDA_CHECK(
         cudaDeviceSetLimit(cudaLimitPersistingL2CacheSize, saved->budget));
   }
@@ -916,6 +915,136 @@ void LfuExact(HT& t) {
   ASSERT_GT(expected.at(keys[1]).score, uint64_t{1} << 40);
 }
 }  // namespace
+
+TEST(LowLoadLookupTest, LegacyAggregateKeepsApiLockPosition) {
+  const HashTableOptions o{
+      4096,   4096,  0,    128,   32,
+      0.5f,   128,   1024, -1,    false,
+      false,  0,     1,    false, nv::merlin::TableMode::kMemory,
+      {3, 7}, {2, 5}};
+  EXPECT_FALSE(o.api_lock);
+  EXPECT_EQ(o.table_mode, nv::merlin::TableMode::kMemory);
+  EXPECT_EQ(o.device_memory_pool.max_pending, 7u);
+  EXPECT_EQ(o.host_memory_pool.max_stock, 2u);
+  EXPECT_FALSE(o.optimize_low_load_find);
+  EXPECT_FALSE(o.optimize_low_load_metadata);
+}
+
+TEST(LowLoadLookupTest, CompactLayoutRejectsMismatches) {
+  using Layout = nv::merlin::LowLoadLookupLayout;
+  nv::merlin::Table<uint64_t, float, uint64_t> t{};
+  t.dim = 32;
+  t.bucket_max_size = 128;
+  t.buckets_num = 1u << 20;
+  t.num_of_memory_slices = 8;
+  t.bytes_per_slice = size_t{2} << 30;
+  ASSERT_TRUE(Layout::supports_compact(t));
+  EXPECT_EQ(Layout::kViewBytes, size_t{1} << 23);
+  EXPECT_EQ(Layout::kBucketsPerSlice, 1u << 17);
+  auto other = t;
+  other.num_of_memory_slices = 7;
+  EXPECT_FALSE(Layout::supports_compact(other));
+  other = t;
+  other.bytes_per_slice /= 2;
+  EXPECT_FALSE(Layout::supports_compact(other));
+  other = t;
+  other.buckets_num /= 2;
+  EXPECT_TRUE(Layout::supports(other));
+  EXPECT_FALSE(Layout::supports_compact(other));
+  other = t;
+  other.dual_bucket_mode = true;
+  EXPECT_FALSE(Layout::supports_compact(other));
+  other = t;
+  other.is_pure_hbm = false;
+  EXPECT_FALSE(Layout::supports_compact(other));
+}
+
+TEST(LowLoadLookupTest, MetadataAllocationFailureAllowsRetry) {
+  MetadataContext context;
+  if (!context.supported) GTEST_SKIP() << "metadata unsupported";
+  ASSERT_TRUE(context.ready);
+  using nv::merlin::MemoryType;
+  struct FailOnce : nv::merlin::DefaultAllocator {
+    bool table_created = false;
+    bool injected = false;
+    void* outstanding = nullptr;
+    void alloc(MemoryType type, void** ptr, size_t size,
+               unsigned flags = cudaHostAllocDefault) override {
+      DefaultAllocator::alloc(type, ptr, size, flags);
+      if (type != MemoryType::Device) return;
+      if (size == sizeof(nv::merlin::Table<uint64_t, float, uint64_t>))
+        table_created = true;
+      if (table_created && !injected &&
+          size == nv::merlin::LowLoadLookupLayout::kViewBytes) {
+        injected = true;
+        outstanding = *ptr;
+        throw std::bad_alloc();
+      }
+    }
+    void free(MemoryType type, void* ptr) override {
+      DefaultAllocator::free(type, ptr);
+      if (ptr == outstanding) outstanding = nullptr;
+    }
+  } allocator;
+  CacheState original;
+  Table<> t;
+  auto options = Options(kLargeCapacity);
+  EXPECT_THROW(t.init(options, &allocator), std::bad_alloc);
+  ASSERT_TRUE(allocator.injected);
+  EXPECT_EQ(allocator.outstanding, nullptr);
+  EXPECT_FALSE(t.using_low_load_metadata());
+  EXPECT_EQ(t.low_load_metadata_bytes(), 0u);
+  original.ExpectUnchanged();
+  t.init(options, &allocator);
+  ASSERT_TRUE(t.using_low_load_metadata());
+  Expected<uint64_t> expected;
+  auto keys = Keys(8);
+  Put(t, keys, 32, 1, expected);
+  ASSERT_TRUE(Check(t, keys, 32, expected));
+  original.ExpectUnchanged();
+}
+
+TEST(LowLoadLookupTest, CrossThreadMetadataReleasePreservesThreadWindows) {
+  MetadataContext context;
+  if (!context.supported) GTEST_SKIP() << "metadata unsupported";
+  ASSERT_TRUE(context.ready);
+  int device;
+  CUDA_CHECK(cudaGetDevice(&device));
+  CacheState original;
+  auto t = std::make_unique<Table<>>();
+  t->init(Options(kLargeCapacity));
+  ASSERT_TRUE(t->using_low_load_metadata());
+  original.ExpectUnchanged();
+  Expected<uint64_t> expected;
+  auto keys = Keys(8);
+  Put(*t, keys, 32, 1, expected);
+  ASSERT_TRUE(Check(*t, keys, 32, expected));
+  original.ExpectUnchanged();
+  std::exception_ptr error;
+  std::thread destroyer([&] {
+    try {
+      CUDA_CHECK(cudaSetDevice(device));
+      DeviceBuffer<unsigned char> marker(4096);
+      RestoreWindow restore;
+      cudaStreamAttrValue policy{};
+      policy.accessPolicyWindow.base_ptr = marker.p;
+      policy.accessPolicyWindow.num_bytes = 4096;
+      policy.accessPolicyWindow.hitRatio = .5f;
+      policy.accessPolicyWindow.hitProp = cudaAccessPropertyPersisting;
+      policy.accessPolicyWindow.missProp = cudaAccessPropertyStreaming;
+      CUDA_CHECK(cudaStreamSetAttribute(
+          0, cudaStreamAttributeAccessPolicyWindow, &policy));
+      CacheState other;
+      t.reset();
+      other.ExpectUnchanged();
+    } catch (...) {
+      error = std::current_exception();
+    }
+  });
+  destroyer.join();
+  if (error) std::rethrow_exception(error);
+  original.ExpectUnchanged();
+}
 
 TEST(LowLoadLookupTest, OptionsAreOptIn) {
   HashTableOptions o;

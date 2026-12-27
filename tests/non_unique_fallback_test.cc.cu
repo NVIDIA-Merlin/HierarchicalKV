@@ -30,8 +30,12 @@ unsigned InputSeed() {
 #include <unordered_map>
 
 namespace {
+static_assert(sizeof(nv::merlin::Bucket<K, V, S>) == 32,
+              "Bucket metadata should fit in a single 32-byte sector");
+
 struct Batch {
   size_t n;
+  size_t dim;
   K* k;
   V* v;
   S* s;
@@ -39,9 +43,10 @@ struct Batch {
   std::vector<K> hk;
   std::vector<V> hv;
   std::vector<S> hs;
-  explicit Batch(size_t count) : n(count), hk(n), hv(n * 32), hs(n) {
+  explicit Batch(size_t count, size_t width = 32)
+      : n(count), dim(width), hk(n), hv(n * dim), hs(n) {
     CUDA_CHECK(cudaMalloc(&k, n * sizeof(K)));
-    CUDA_CHECK(cudaMalloc(&v, n * 32 * sizeof(V)));
+    CUDA_CHECK(cudaMalloc(&v, n * dim * sizeof(V)));
     CUDA_CHECK(cudaMalloc(&s, n * sizeof(S)));
     CUDA_CHECK(cudaMalloc(&f, n));
   }
@@ -54,7 +59,7 @@ struct Batch {
   void upload() {
     CUDA_CHECK(cudaMemcpy(k, hk.data(), n * sizeof(K), cudaMemcpyHostToDevice));
     CUDA_CHECK(
-        cudaMemcpy(v, hv.data(), n * 32 * sizeof(V), cudaMemcpyHostToDevice));
+        cudaMemcpy(v, hv.data(), n * dim * sizeof(V), cudaMemcpyHostToDevice));
     CUDA_CHECK(cudaMemcpy(s, hs.data(), n * sizeof(S), cudaMemcpyHostToDevice));
     // Inputs must be visible before any nonblocking-stream worker starts.
     CUDA_CHECK(cudaDeviceSynchronize());
@@ -72,7 +77,7 @@ struct Batch {
       size_t at = order[i];
       hk[i] = keys[at];
       hs[i] = scores[at];
-      std::copy_n(values.data() + at * 32, 32, hv.data() + i * 32);
+      std::copy_n(values.data() + at * dim, dim, hv.data() + i * dim);
       signature = (signature ^ hk[i]) * 1099511628211ull;
       signature = (signature ^ hs[i]) * 1099511628211ull;
     }
@@ -82,7 +87,7 @@ struct Batch {
   }
   void version_values() {
     for (size_t i = 0; i < n; ++i)
-      for (size_t j = 0; j < 32; ++j) hv[i * 32 + j] = V(hs[i] * 32 + j);
+      for (size_t j = 0; j < dim; ++j) hv[i * dim + j] = V(hs[i] * dim + j);
   }
 };
 TableOptions opts(size_t cap = 128) {
@@ -116,6 +121,38 @@ void export_unique(HT<Strategy>& t, Batch& b, size_t& count) {
   }
 }
 }  // namespace
+
+TEST(FallbackExtra, RepeatedKeysAcrossCapacityGrowth) {
+  HT<EvictStrategy::kCustomized> table;
+  TableOptions o = opts(512);
+  o.init_capacity = 128;
+  table.init(o);
+  // Exercise all four claim words after growth, including the final bucket.
+  Batch inputs(12), out(512);
+  K key = 1;
+  for (size_t bucket = 0; bucket < 4; ++bucket) {
+    while ((nv::merlin::Murmur3HashHost(key) % 512) / 128 != bucket) ++key;
+    std::fill_n(inputs.hk.begin() + bucket * 3, 3, key++);
+  }
+  for (size_t cap : {128u, 256u, 512u}) {
+    if (cap != 128) table.reserve(cap, 0);
+    ASSERT_EQ(table.capacity(), cap);
+    std::fill(inputs.hs.begin(), inputs.hs.end(), S(cap));
+    inputs.version_values();
+    inputs.upload();
+    table.insert_or_assign(inputs.n, inputs.k, inputs.v, inputs.s, 0, false);
+    size_t count = 0;
+    ASSERT_NO_FATAL_FAILURE(export_unique(table, out, count));
+    ASSERT_EQ(count, 4u);
+    for (size_t i = 0; i < count; ++i) {
+      EXPECT_NE(std::find(inputs.hk.begin(), inputs.hk.end(), out.hk[i]),
+                inputs.hk.end());
+      EXPECT_EQ(out.hs[i], S(cap));
+      for (size_t j = 0; j < out.dim; ++j)
+        EXPECT_EQ(out.hv[i * out.dim + j], V(cap * out.dim + j));
+    }
+  }
+}
 
 TEST(FallbackExtra, RefreshDuplicateKeysAndNonWarpTails) {
   for (size_t n : {1u, 3u, 5u, 31u, 33u, 127u, 129u, 4099u}) {
@@ -444,42 +481,48 @@ TEST(FallbackAddressTest, NonPowerOfTwoBucketsAndGenericRoute) {
 }
 
 template <class Score>
-void CheckMaximumScore() {
+void CheckMaximumScore(bool unique_key = false) {
   using Table =
       nv::merlin::HashTable<uint64_t, float, Score, EvictStrategy::kCustomized>;
   Table table;
-  table.init(opts());
-  Batch initial(128);
+  // A value larger than the TLPv2 limit sends unique batches through the
+  // same full-bucket helper with RetryLocked=false.
+  const size_t dim = unique_key ? 132 : 32;
+  auto o = opts();
+  o.dim = dim;
+  o.max_hbm_for_vectors = o.max_capacity * dim * sizeof(V);
+  table.init(o);
+  Batch initial(128, dim);
   Score* score;
   CUDA_CHECK(cudaMalloc(&score, 128 * sizeof(Score)));
   std::vector<Score> s(128, std::numeric_limits<Score>::max());
   for (size_t i = 0; i < 128; ++i) {
     initial.hk[i] = i + 1;
-    for (size_t j = 0; j < 32; ++j)
-      initial.hv[i * 32 + j] = float((i + 1) * 32 + j);
+    for (size_t j = 0; j < dim; ++j)
+      initial.hv[i * dim + j] = float((i + 1) * dim + j);
   }
   initial.upload();
   CUDA_CHECK(
       cudaMemcpy(score, s.data(), 128 * sizeof(Score), cudaMemcpyHostToDevice));
-  table.insert_or_assign(128, initial.k, initial.v, score, 0, false);
+  table.insert_or_assign(128, initial.k, initial.v, score, 0, unique_key);
   CUDA_CHECK(cudaDeviceSynchronize());
-  Batch settle(1);
+  Batch settle(1, dim);
   settle.hk[0] = 1;
-  for (size_t j = 0; j < 32; ++j) settle.hv[j] = float(32 + j);
+  for (size_t j = 0; j < dim; ++j) settle.hv[j] = float(dim + j);
   settle.upload();
   // Force a fresh full-table selector sample before the new-key minimum path.
   for (int r = 0; r < 15; ++r)
-    table.insert_or_assign(1, settle.k, settle.v, score, 0, false);
+    table.insert_or_assign(1, settle.k, settle.v, score, 0, unique_key);
   CUDA_CHECK(cudaDeviceSynchronize());
-  Batch incoming(1);
+  Batch incoming(1, dim);
   incoming.hk[0] = 129;
-  for (size_t j = 0; j < 32; ++j) incoming.hv[j] = float(129 * 32 + j);
+  for (size_t j = 0; j < dim; ++j) incoming.hv[j] = float(129 * dim + j);
   incoming.upload();
   Score lower = std::numeric_limits<Score>::max() - 1;
   CUDA_CHECK(cudaMemcpy(score, &lower, sizeof(Score), cudaMemcpyHostToDevice));
-  table.insert_or_assign(1, incoming.k, incoming.v, score, 0, false);
+  table.insert_or_assign(1, incoming.k, incoming.v, score, 0, unique_key);
   CUDA_CHECK(cudaDeviceSynchronize());
-  Batch out(128);
+  Batch out(128, dim);
   size_t count = table.export_batch(128, 0, out.k, out.v, score, 0);
   CUDA_CHECK(cudaDeviceSynchronize());
   std::vector<Score> got(128);
@@ -488,28 +531,28 @@ void CheckMaximumScore() {
   CUDA_CHECK(cudaMemcpy(got.data(), score, count * sizeof(Score),
                         cudaMemcpyDeviceToHost));
   ASSERT_EQ(count, 128u);
-  CUDA_CHECK(
-      cudaMemcpy(out.hv.data(), out.v, count * 128, cudaMemcpyDeviceToHost));
+  CUDA_CHECK(cudaMemcpy(out.hv.data(), out.v, count * dim * sizeof(V),
+                        cudaMemcpyDeviceToHost));
   std::unordered_set<uint64_t> unchanged;
   for (size_t i = 0; i < count; ++i) {
     EXPECT_TRUE(unchanged.insert(out.hk[i]).second);
     EXPECT_GE(out.hk[i], 1u);
     EXPECT_LE(out.hk[i], 128u);
     EXPECT_EQ(got[i], std::numeric_limits<Score>::max());
-    for (size_t j = 0; j < 32; ++j)
-      EXPECT_EQ(out.hv[i * 32 + j], float(out.hk[i] * 32 + j));
+    for (size_t j = 0; j < dim; ++j)
+      EXPECT_EQ(out.hv[i * dim + j], float(out.hk[i] * dim + j));
   }
   Score equal = std::numeric_limits<Score>::max();
   CUDA_CHECK(cudaMemcpy(score, &equal, sizeof(Score), cudaMemcpyHostToDevice));
-  table.insert_or_assign(1, incoming.k, incoming.v, score, 0, false);
+  table.insert_or_assign(1, incoming.k, incoming.v, score, 0, unique_key);
   CUDA_CHECK(cudaDeviceSynchronize());
   count = table.export_batch(128, 0, out.k, out.v, score, 0);
   CUDA_CHECK(cudaDeviceSynchronize());
   ASSERT_EQ(count, 128u);
   CUDA_CHECK(
       cudaMemcpy(out.hk.data(), out.k, count * 8, cudaMemcpyDeviceToHost));
-  CUDA_CHECK(
-      cudaMemcpy(out.hv.data(), out.v, count * 128, cudaMemcpyDeviceToHost));
+  CUDA_CHECK(cudaMemcpy(out.hv.data(), out.v, count * dim * sizeof(V),
+                        cudaMemcpyDeviceToHost));
   CUDA_CHECK(cudaMemcpy(got.data(), score, count * sizeof(Score),
                         cudaMemcpyDeviceToHost));
   std::unordered_set<uint64_t> seen;
@@ -518,13 +561,13 @@ void CheckMaximumScore() {
     EXPECT_TRUE(seen.insert(out.hk[i]).second);
     inserted |= out.hk[i] == 129;
     EXPECT_EQ(got[i], equal);
-    for (size_t j = 0; j < 32; ++j)
-      EXPECT_EQ(out.hv[i * 32 + j], float(out.hk[i] * 32 + j));
+    for (size_t j = 0; j < dim; ++j)
+      EXPECT_EQ(out.hv[i * dim + j], float(out.hk[i] * dim + j));
   }
   EXPECT_TRUE(inserted);
   EXPECT_EQ(table.size(0), 128u);
   for (int r = 0; r < 15; ++r)
-    table.insert_or_assign(1, incoming.k, incoming.v, score, 0, false);
+    table.insert_or_assign(1, incoming.k, incoming.v, score, 0, unique_key);
   CUDA_CHECK(cudaDeviceSynchronize());
   EXPECT_EQ(table.size(0), 128u);
   cudaFree(score);
@@ -534,6 +577,11 @@ TEST(FallbackBoundaryTest, FullMaximumScore64AdmitsEqualAndRejectsLower) {
 }
 TEST(FallbackBoundaryTest, FullMaximumScore32AdmitsEqualAndRejectsLower) {
   CheckMaximumScore<uint32_t>();
+}
+
+TEST(FallbackBoundaryTest, UniqueFallbackAdmitsEqualAndRejectsLower) {
+  CheckMaximumScore<uint64_t>(true);
+  CheckMaximumScore<uint32_t>(true);
 }
 
 TEST(FallbackSelectorTest, StableOccupanciesKeepTailsAndTupleConsistency) {

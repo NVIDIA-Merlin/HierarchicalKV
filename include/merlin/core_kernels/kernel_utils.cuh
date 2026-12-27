@@ -1020,22 +1020,10 @@ __device__ __forceinline__ OccupyResult find_and_lock_when_full(
 
       // Step 1: try find and lock the desired_key.
       do {
-        if constexpr (RetryLocked) {
-          // A nonmatching CAS has relaxed load semantics. Avoid its RMW
-          // transaction; matching keys still acquire the original slot lock.
-          expected_key = current_key->load(cuda::std::memory_order_relaxed);
-          result = false;
-          if (expected_key == desired_key) {
-            result = current_key->compare_exchange_strong(
-                expected_key, static_cast<K>(LOCKED_KEY), LOCK_MEM_ORDER,
-                cuda::std::memory_order_relaxed);
-          }
-        } else {
-          expected_key = desired_key;
-          result = current_key->compare_exchange_strong(
-              expected_key, static_cast<K>(LOCKED_KEY), LOCK_MEM_ORDER,
-              cuda::std::memory_order_relaxed);
-        }
+        expected_key = desired_key;
+        result = current_key->compare_exchange_strong(
+            expected_key, static_cast<K>(LOCKED_KEY), LOCK_MEM_ORDER,
+            cuda::std::memory_order_relaxed);
         vote = g.ballot(result);
         if (vote) {
           src_lane = __ffs(vote) - 1;
@@ -1043,9 +1031,6 @@ __device__ __forceinline__ OccupyResult find_and_lock_when_full(
           return OccupyResult::DUPLICATE;
         }
         vote = g.ballot(expected_key == static_cast<K>(LOCKED_KEY));
-        if constexpr (RetryLocked) {
-          if (vote) return OccupyResult::CONTINUE;
-        }
       } while (vote != 0);
     }
   }
@@ -1064,8 +1049,7 @@ __device__ __forceinline__ OccupyResult find_and_lock_when_full(
           bucket->keys(key_pos)->load(cuda::std::memory_order_relaxed);
       min_saw_locked |= expected_key == static_cast<K>(LOCKED_KEY);
     }
-    if ((RetryLocked && local_min_score_pos < 0) ||
-        temp_min_score_val < local_min_score_val) {
+    if (local_min_score_pos < 0 || temp_min_score_val < local_min_score_val) {
       if constexpr (!RetryLocked) {
         while ((expected_key = bucket->keys(key_pos)->load(LOCK_MEM_ORDER)) ==
                static_cast<K>(LOCKED_KEY)) {

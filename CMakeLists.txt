@@ -109,6 +109,10 @@ target_compile_features(merlin_hashtable_test PUBLIC cxx_std_14)
 set_target_properties(merlin_hashtable_test PROPERTIES  CUDA_ARCHITECTURES OFF)
 TARGET_LINK_LIBRARIES(merlin_hashtable_test gtest_main)
 
+add_executable(packed_upsert_test tests/packed_upsert_test.cc.cu)
+set_target_properties(packed_upsert_test PROPERTIES CUDA_ARCHITECTURES OFF)
+target_link_libraries(packed_upsert_test gtest_main)
+
 add_executable(non_unique_fallback_test tests/non_unique_fallback_test.cc.cu)
 set_target_properties(non_unique_fallback_test PROPERTIES CUDA_ARCHITECTURES OFF)
 target_link_libraries(non_unique_fallback_test gtest_main)

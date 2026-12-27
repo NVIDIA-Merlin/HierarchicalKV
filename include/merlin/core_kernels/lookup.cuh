@@ -996,12 +996,50 @@ __global__ void lookup_kernel_with_io(
   }
 }
 
-// Fixed 128-slot buckets and float32[32] rows. Same probe and miss semantics.
+// Each tile copies one row in two float4 transfers per lane. The compact
+// variant keeps one pointer per bucket and reconstructs the value address
+// from a small array of HBM slice bases passed as kernel parameters.
+struct LowLoadLookupLayout {
+  static constexpr unsigned kTile = 4;
+  static constexpr unsigned kDim = 2 * kTile * sizeof(float4) / sizeof(float);
+  static constexpr unsigned kBucketSlots = 128;
+  static constexpr unsigned kBucketValues = kBucketSlots * kDim;
+  static constexpr unsigned kBlock = 128;
+  static constexpr size_t kCapacity = size_t{1} << 27;
+  static constexpr size_t kSliceBytes = size_t{2} << 30;
+  static constexpr size_t kBucketCount = kCapacity / kBucketSlots;
+  static constexpr size_t kBucketsPerSlice =
+      kSliceBytes / (kBucketValues * sizeof(float));
+  static constexpr size_t kSliceCount = kBucketCount / kBucketsPerSlice;
+  static constexpr size_t kViewBytes =
+      kBucketCount * sizeof(unsigned long long);
+
+  static_assert(kBucketSlots % kTile == 0 && kBlock % kTile == 0);
+  static_assert(kCapacity % kBucketSlots == 0 &&
+                kSliceBytes % (kBucketValues * sizeof(float)) == 0 &&
+                kBucketCount % kBucketsPerSlice == 0);
+
+  template <class K, class V, class S>
+  static bool supports(const Table<K, V, S>& table) {
+    return table.is_pure_hbm && !table.dual_bucket_mode && table.dim == kDim &&
+           table.bucket_max_size == kBucketSlots && table.buckets_num != 0 &&
+           (table.buckets_num & (table.buckets_num - 1)) == 0;
+  }
+
+  template <class K, class V, class S>
+  static bool supports_compact(const Table<K, V, S>& table) {
+    return supports(table) && table.buckets_num == kBucketCount &&
+           table.bytes_per_slice == kSliceBytes &&
+           table.num_of_memory_slices == kSliceCount;
+  }
+};
+
 template <class K, class V, class S, class FF>
 __global__ void lookup_kernel_low_load_fixed(
     Bucket<K, V, S>* buckets, size_t buckets_num, const K* __restrict keys,
     V* __restrict values, S* __restrict scores, FF found_functor, size_t n) {
-  constexpr unsigned TILE = 4;
+  using Layout = LowLoadLookupLayout;
+  constexpr unsigned TILE = Layout::kTile;
   auto g = cg::tiled_partition<TILE>(cg::this_thread_block());
   unsigned rank = g.thread_rank();
   size_t idx = (size_t(blockIdx.x) * blockDim.x + threadIdx.x) / TILE;
@@ -1009,13 +1047,14 @@ __global__ void lookup_kernel_low_load_fixed(
   K key = keys[idx];
   if (IS_RESERVED_KEY<K>(key)) return;
   K hash = Murmur3HashDevice(key);
-  auto* bucket = buckets + ((hash >> 7) & (buckets_num - 1));
-  unsigned start = static_cast<unsigned>(hash) & 124;
+  auto* bucket = buckets + ((hash / Layout::kBucketSlots) & (buckets_num - 1));
+  unsigned start =
+      static_cast<unsigned>(hash % Layout::kBucketSlots) / TILE * TILE;
   int pos = -1;
   bool found = false;
 #pragma unroll 1
-  for (unsigned off = 0; off < 128; off += TILE) {
-    unsigned p = (start + off + rank) & 127;
+  for (unsigned off = 0; off < Layout::kBucketSlots; off += TILE) {
+    unsigned p = (start + off + rank) % Layout::kBucketSlots;
     K expected = bucket->keys(p)->load(cuda::std::memory_order_relaxed);
     unsigned vote = g.ballot(expected == key);
     if (vote) {
@@ -1026,16 +1065,16 @@ __global__ void lookup_kernel_low_load_fixed(
     if (g.any(expected == static_cast<K>(EMPTY_KEY))) break;
   }
   if (found) {
-    const V* src = bucket->vectors + size_t(pos) * 32;
-    V* dst = values + idx * 32;
+    const V* src = bucket->vectors + size_t(pos) * Layout::kDim;
+    V* dst = values + idx * Layout::kDim;
     if ((reinterpret_cast<uintptr_t>(dst) & 15) == 0) {
       const float4* a = reinterpret_cast<const float4*>(src);
       float4* b = reinterpret_cast<float4*>(dst);
       b[rank] = a[rank];
-      b[rank + 4] = a[rank + 4];
+      b[rank + TILE] = a[rank + TILE];
     } else {
 #pragma unroll
-      for (unsigned j = rank; j < 32; j += TILE) dst[j] = src[j];
+      for (unsigned j = rank; j < Layout::kDim; j += TILE) dst[j] = src[j];
     }
     if (rank == 0 && scores != nullptr)
       scores[idx] = bucket->scores(pos)->load(cuda::std::memory_order_relaxed);
@@ -1053,7 +1092,7 @@ __global__ void lookup_kernel_low_load_fixed(
 
 template <class V>
 struct LowLoadSliceBases {
-  const V* p[8];
+  const V* p[LowLoadLookupLayout::kSliceCount];
 };
 template <class K, class V, class S>
 __global__ void build_low_load_key_view(const Bucket<K, V, S>* buckets,
@@ -1070,24 +1109,28 @@ __global__ void lookup_kernel_low_load_compact(
     const HKV_LOW_LOAD_GRID_CONSTANT LowLoadSliceBases<V> slices,
     const K* __restrict keys, V* __restrict values, S* __restrict scores,
     FF found_functor, size_t n) {
-  auto g = cg::tiled_partition<4>(cg::this_thread_block());
+  using Layout = LowLoadLookupLayout;
+  constexpr unsigned TILE = Layout::kTile;
+  auto g = cg::tiled_partition<TILE>(cg::this_thread_block());
   unsigned rank = g.thread_rank();
-  size_t idx = (size_t(blockIdx.x) * blockDim.x + threadIdx.x) / 4;
+  size_t idx = (size_t(blockIdx.x) * blockDim.x + threadIdx.x) / TILE;
   if (idx >= n) return;
   K key = keys[idx];
   if (IS_RESERVED_KEY<K>(key)) return;
   K hash = Murmur3HashDevice(key);
-  unsigned bkt = unsigned((hash >> 7) & (buckets_num - 1));
-  unsigned start = unsigned(hash) & 124;
+  unsigned bkt = unsigned((hash / Layout::kBucketSlots) & (buckets_num - 1));
+  unsigned start =
+      static_cast<unsigned>(hash % Layout::kBucketSlots) / TILE * TILE;
   AtomicKey<K>* key_ptr;
   const V* vector_ptr;
   key_ptr = reinterpret_cast<AtomicKey<K>*>(__ldg(keys_view + bkt));
-  vector_ptr = slices.p[bkt >> 17] + size_t(bkt & 131071) * 4096;
+  vector_ptr = slices.p[bkt / Layout::kBucketsPerSlice] +
+               (bkt % Layout::kBucketsPerSlice) * Layout::kBucketValues;
   int pos = -1;
   bool found = false;
 #pragma unroll 1
-  for (unsigned off = 0; off < 128; off += 4) {
-    unsigned p = (start + off + rank) & 127;
+  for (unsigned off = 0; off < Layout::kBucketSlots; off += TILE) {
+    unsigned p = (start + off + rank) % Layout::kBucketSlots;
     K expected = key_ptr[p].load(cuda::std::memory_order_relaxed);
     unsigned vote = g.ballot(expected == key);
     if (vote) {
@@ -1098,17 +1141,17 @@ __global__ void lookup_kernel_low_load_compact(
     if (g.any(expected == static_cast<K>(EMPTY_KEY))) break;
   }
   if (found) {
-    const V* src = vector_ptr + size_t(pos) * 32;
-    V* dst = values + idx * 32;
+    const V* src = vector_ptr + size_t(pos) * Layout::kDim;
+    V* dst = values + idx * Layout::kDim;
     if ((reinterpret_cast<uintptr_t>(dst) & 15) == 0) {
       const float4* a = reinterpret_cast<const float4*>(src);
       float4* b = reinterpret_cast<float4*>(dst);
-      float4 x = a[rank], y = a[rank + 4];
+      float4 x = a[rank], y = a[rank + TILE];
       b[rank] = x;
-      b[rank + 4] = y;
+      b[rank + TILE] = y;
     } else {
 #pragma unroll
-      for (unsigned j = rank; j < 32; j += 4) dst[j] = src[j];
+      for (unsigned j = rank; j < Layout::kDim; j += TILE) dst[j] = src[j];
     }
     if (rank == 0 && scores != nullptr)
       scores[idx] =
