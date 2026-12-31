@@ -323,17 +323,30 @@ TEST(BatchDedupUpsertTest, SameKeyWithDifferentValuesLastOccurrenceWins) {
 namespace {
 // Fills a small table well past capacity. Each resident key must hold the
 // last occurrence from the most recent batch that contained it.
+// With `hot_buckets` > 0, every key's home bucket is one of the first
+// `hot_buckets` buckets, so those buckets overflow while the table's load
+// stays low.
 template <int Strategy>
-void RunEviction(size_t dim, size_t capacity) {
-  SCOPED_TRACE(testing::Message() << "dim=" << dim << " capacity=" << capacity);
+void RunEviction(size_t dim, size_t capacity, size_t hot_buckets = 0) {
+  SCOPED_TRACE(testing::Message() << "dim=" << dim << " capacity=" << capacity
+                                  << " hot_buckets=" << hot_buckets);
   constexpr bool customized = Strategy == EvictStrategy::kCustomized;
   Table<Strategy> table;
   table.init(Options(capacity, dim));
-  std::mt19937_64 rng(Seed() + dim + capacity);
+  table.set_global_epoch(9);
+  std::mt19937_64 rng(Seed() + dim + capacity + hot_buckets);
+  const size_t room = hot_buckets ? hot_buckets * 128 : capacity;
+  std::vector<K> pool;
+  for (K key = 1; hot_buckets && pool.size() < 4 * room; ++key) {
+    if (nv::merlin::Murmur3HashHost(key) % capacity / 128 < hot_buckets)
+      pool.push_back(key);
+  }
   std::unordered_map<K, S> expected;  // key -> version of latest write
   for (int round = 0; round < 20; ++round) {
-    const size_t n = 2 * capacity + 3;
-    auto keys = UniformKeys(n, 4 * capacity, rng);
+    const size_t n = 2 * room + 3;
+    auto keys = UniformKeys(n, 4 * room, rng);
+    if (hot_buckets)
+      for (auto& k : keys) k = pool[k - 1];
     for (size_t i = 0; i < n; i += 13) keys[i] = kEmpty;
     // Newer rounds carry higher scores, so they displace older residents.
     Request req(keys, Versions(n, 1 + round * 70000), dim);
@@ -343,7 +356,7 @@ void RunEviction(size_t dim, size_t capacity) {
     for (const auto& kv : req.last())
       expected[kv.first] = req.versions[kv.second];
     Resident r = ExportUnique(table, dim);
-    if (round > 0) EXPECT_EQ(r.k.size(), capacity) << "round " << round;
+    if (round > 0) EXPECT_EQ(r.k.size(), room) << "round " << round;
     size_t failures = 0;
     for (size_t i = 0; i < r.k.size() && failures < 8; ++i) {
       auto it = expected.find(r.k[i]);
@@ -372,6 +385,16 @@ TEST(BatchDedupUpsertTest, EvictionWithRepeatsKeepsOneSlotPerKey) {
     RunEviction<EvictStrategy::kLru>(dim, 1024);
   }
   RunEviction<EvictStrategy::kCustomized>(32, 384);  // non-power-of-two
+}
+
+TEST(BatchDedupUpsertTest, EvictionInFewBucketsOfALightTable) {
+  // Two overflowing buckets in a table loaded below 4%: 64- to 256-byte rows
+  // take the tile kernel with in-kernel election once the load is sampled.
+  for (size_t dim : {16u, 32u, 64u}) {
+    RunEviction<EvictStrategy::kCustomized>(dim, 128 * 64, 2);
+    RunEviction<EvictStrategy::kLru>(dim, 128 * 64, 2);
+    RunEviction<EvictStrategy::kEpochLru>(dim, 128 * 64, 2);
+  }
 }
 
 TEST(BatchDedupUpsertTest, RefusedRepresentativeDoesNotAdmitEarlierScores) {

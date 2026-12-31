@@ -16,6 +16,7 @@
 
 #pragma once
 
+#include "batch_dedup.cuh"
 #include "fast_bucket_div.cuh"
 #include "kernel_utils.cuh"
 
@@ -1360,7 +1361,9 @@ __global__ void upsert_kernel_with_io_core(
     const size_t bucket_max_size_runtime, const size_t buckets_num,
     const size_t dim, const K* __restrict keys, const V* __restrict values,
     const S* __restrict scores, const S global_epoch, size_t N,
-    HkvFastBucketDiv bucket_div) {
+    HkvFastBucketDiv bucket_div,
+    const BatchDedup::Word* __restrict dedup_set = nullptr,
+    const uint32_t* __restrict dedup_slots = nullptr) {
   const size_t bucket_max_size =
       FixedBucketCapacity ? FixedBucketCapacity : bucket_max_size_runtime;
   auto g = cg::tiled_partition<TILE_SIZE>(cg::this_thread_block());
@@ -1377,6 +1380,15 @@ __global__ void upsert_kernel_with_io_core(
 
     if constexpr (!ClaimKey) {
       if (IS_RESERVED_KEY<K>(insert_key)) continue;
+      // After batch deduplication, only the elected occurrence proceeds.
+      if (dedup_slots != nullptr) {
+        const uint32_t slot = dedup_slots[key_idx];
+        if (slot != BatchDedup::kNoSlot &&
+            static_cast<uint32_t>(dedup_set[slot]) !=
+                static_cast<uint32_t>(key_idx)) {
+          continue;
+        }
+      }
     }
 
     const S insert_score = g.shfl(
@@ -1529,6 +1541,30 @@ struct SelectUpsertKernelWithIO {
               scores, global_epoch, N, bucket_div);
     }
     return;
+  }
+  // The tile kernel without claims at a fixed tile size, for distinct keys
+  // or, with `dedup_set` and `dedup_slots` from batch deduplication, for the
+  // elected occurrence of each key.
+  template <uint32_t TILE_SIZE, uint32_t FixedBucketCapacity = 0>
+  static void launch_unique(const int& block_size, const size_t bucket_max_size,
+                            const size_t buckets_num, const size_t dim,
+                            cudaStream_t& stream, const size_t& n,
+                            const Table<K, V, S>* __restrict table,
+                            Bucket<K, V, S>* buckets, const K* __restrict keys,
+                            const V* __restrict values,
+                            const S* __restrict scores, const S global_epoch,
+                            const BatchDedup::Word* dedup_set = nullptr,
+                            const uint32_t* dedup_slots = nullptr) {
+    const HkvFastBucketDiv bucket_div(FixedBucketCapacity == 128 ? buckets_num
+                                                                 : 1);
+    const int launch_block_size = ((block_size + 31) / 32) * 32;
+    const size_t N = n * TILE_SIZE;
+    const size_t grid_size = SAFE_GET_GRID_SIZE(N, launch_block_size);
+    upsert_kernel_with_io_core<K, V, S, Strategy, TILE_SIZE, false,
+                               FixedBucketCapacity>
+        <<<grid_size, launch_block_size, 0, stream>>>(
+            table, buckets, bucket_max_size, buckets_num, dim, keys, values,
+            scores, global_epoch, N, bucket_div, dedup_set, dedup_slots);
   }
   static void execute_kernel(const float& load_factor, const int& block_size,
                              const size_t bucket_max_size,

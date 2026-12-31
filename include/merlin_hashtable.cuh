@@ -1168,8 +1168,8 @@ class HashTable : public HashTableBase<K, V, S> {
    * `kCustomized` when @p ignore_evict_strategy is true), a batch of up to
    * 2^30 keys acts as if it contained only the last occurrence of each key:
    * that occurrence supplies the value and score, including for eviction and
-   * admission. This needs device workspace of about 12 bytes per key plus 24
-   * to 48 bytes per key for a temporary set. LFU-family strategies add the
+   * admission. This needs device workspace of about 12 bytes per key plus 32
+   * to 64 bytes per key for a temporary set. LFU-family strategies add the
    * increment of every occurrence. They, larger batches and tables without
    * the API lock keep the claim-based path, whose writer order among repeats
    * is unspecified.
@@ -1259,6 +1259,27 @@ class HashTable : public HashTableBase<K, V, S> {
       check_evict_strategy(scores);
     }
 
+    // Find the last occurrence of each key. Marking reads only the input keys
+    // and pooled workspace, so it is queued before the API lock and runs
+    // while the lock is acquired. The fast-mode branch below checks the mode
+    // again under the lock before it consumes the marks.
+    typename DeviceMemoryPool::template StaticWorkspace<1> dedup_ws;
+    BatchDedup::Word* dedup_set = nullptr;
+    uint32_t* dedup_slots = nullptr;
+    key_type* representatives = nullptr;
+    if (!is_memory_mode() && is_fast_mode() &&
+        dedup_upsert_batch<evict_strategy_>(n, unique_key)) {
+      MultiVector<BatchDedup::Word, uint32_t, key_type> mv(
+          BatchDedup::capacity(n), n, n);
+      dedup_ws = dev_mem_pool_->get_workspace<1>(mv.total_size(), stream);
+      auto temp_storage = dedup_ws.template get<uint8_t*>(0);
+      dedup_set = get_vector<0>(mv, temp_storage);
+      dedup_slots = get_vector<1>(mv, temp_storage);
+      representatives = get_vector<2>(mv, temp_storage);
+      launch_batch_dedup_mark<key_type>(keys, n, dedup_set, dedup_slots,
+                                        stream);
+    }
+
     std::unique_ptr<insert_unique_lock> lock_ptr;
     if (options_.api_lock) {
       lock_ptr = std::make_unique<insert_unique_lock>(mutex_, stream);
@@ -1316,20 +1337,23 @@ class HashTable : public HashTableBase<K, V, S> {
                                    scores, global_epoch_, batch_unique);
         }
       };
-      if (dedup_upsert_batch<evict_strategy_>(n, unique_key)) {
-        // Elect the last occurrence of each key, then take the unique path.
-        const size_t slots = BatchDedup::capacity(n);
-        MultiVector<key_type, uint32_t, uint32_t, key_type> mv(slots, slots, n,
-                                                               n);
-        const size_type dev_ws_size = mv.total_size();
-        auto dev_ws{dev_mem_pool_->get_workspace<1>(dev_ws_size, stream)};
-        auto temp_storage = dev_ws.get<uint8_t*>(0);
-        auto set_keys = get_vector<0>(mv, temp_storage);
-        auto set_last = get_vector<1>(mv, temp_storage);
-        auto key_slots = get_vector<2>(mv, temp_storage);
-        auto representatives = get_vector<3>(mv, temp_storage);
-        launch_batch_dedup<key_type>(keys, n, set_keys, set_last, key_slots,
-                                     representatives, stream);
+      // A marked batch acts as a batch of distinct keys: the tile kernel
+      // skips every occurrence but the last one, and the other kernels read
+      // a key copy that masks those occurrences.
+      const bool marked = dedup_slots != nullptr;
+      if ((unique_key || marked) && outcomes == nullptr &&
+          upsert_tile_kernel_preferred(load_factor)) {
+        using TileSelector =
+            SelectUpsertKernelWithIO<key_type, value_type, score_type,
+                                     evict_strategy_>;
+        TileSelector::template launch_unique<8, 128>(
+            options_.block_size, options_.max_bucket_size, table_->buckets_num,
+            options_.dim, stream, n, d_table_, table_->buckets, keys,
+            reinterpret_cast<const value_type*>(values), scores, global_epoch_,
+            dedup_set, dedup_slots);
+      } else if (marked) {
+        launch_batch_dedup_elect<key_type>(keys, n, dedup_set, dedup_slots,
+                                           representatives, stream);
         upsert(representatives, true);
       } else {
         upsert(keys, unique_key);
@@ -4043,6 +4067,17 @@ class HashTable : public HashTableBase<K, V, S> {
            n <= BatchDedup::kMaxBatch;
   }
 
+  // Whether a batch of distinct keys takes the 8-lane tile kernel instead of
+  // TLPv2. On an H100 NVL with 128-slot buckets, the tile kernel was at least
+  // as fast for 64- to 256-byte value rows at loads up to 0.6, and slower for
+  // 512-byte rows or, depending on the row size, at loads of 0.7 to 0.9.
+  // Rows of up to 32 bytes keep TLPv1, which was not compared.
+  inline bool upsert_tile_kernel_preferred(float load_factor) const noexcept {
+    const size_t row_bytes = options_.dim * sizeof(value_type);
+    return options_.max_bucket_size == 128 && row_bytes > 32 &&
+           row_bytes <= 256 && load_factor <= kUpsertTileMaxLoad;
+  }
+
   /**
    * @brief Returns the load factor by sampling up to 1024 buckets.
    *
@@ -4146,6 +4181,7 @@ class HashTable : public HashTableBase<K, V, S> {
   bool initialized_ = false;
   mutable group_shared_mutex mutex_;
   const unsigned int kernel_select_interval_ = 7;
+  static constexpr float kUpsertTileMaxLoad = 0.6f;
   std::unique_ptr<DeviceMemoryPool> dev_mem_pool_;
   std::unique_ptr<HostMemoryPool> host_mem_pool_;
   allocator_type* allocator_;
