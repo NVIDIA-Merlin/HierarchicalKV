@@ -1161,6 +1161,19 @@ class HashTable : public HashTableBase<K, V, S> {
    *
    * @param stream The CUDA stream that is used to execute the operation.
    * @param unique_key If all keys in the same batch are unique.
+   * @parblock
+   * With `unique_key=false`, single-bucket tables with values in device
+   * memory store each repeated key in one slot. If the API lock is enabled
+   * and the applied strategy is not `kLfu` or `kEpochLfu` (it is
+   * `kCustomized` when @p ignore_evict_strategy is true), a batch of up to
+   * 2^30 keys acts as if it contained only the last occurrence of each key:
+   * that occurrence supplies the value and score, including for eviction and
+   * admission. This needs device workspace of about 12 bytes per key plus 24
+   * to 48 bytes per key for a temporary set. LFU-family strategies add the
+   * increment of every occurrence. They, larger batches and tables without
+   * the API lock keep the claim-based path, whose writer order among repeats
+   * is unspecified.
+   * @endparblock
    *
    * @param ignore_evict_strategy A boolean option indicating whether if
    * the insert_or_assign ignores the evict strategy of table with current
@@ -1280,24 +1293,46 @@ class HashTable : public HashTableBase<K, V, S> {
 
       using Selector = KernelSelector_Upsert<key_type, value_type, score_type,
                                              evict_strategy_, ArchTag>;
-      if (Selector::callable(unique_key,
-                             static_cast<uint32_t>(options_.max_bucket_size),
-                             static_cast<uint32_t>(options_.dim))) {
-        typename Selector::Params kernelParams(
-            load_factor, table_->buckets, table_->buckets_size,
-            table_->buckets_num,
-            static_cast<uint32_t>(options_.max_bucket_size),
-            static_cast<uint32_t>(options_.dim), keys, values, scores, n,
-            global_epoch_, outcomes);
-        Selector::select_kernel(kernelParams, stream);
+      auto upsert = [&](const key_type* batch_keys, bool batch_unique) {
+        if (Selector::callable(batch_unique,
+                               static_cast<uint32_t>(options_.max_bucket_size),
+                               static_cast<uint32_t>(options_.dim))) {
+          typename Selector::Params kernelParams(
+              load_factor, table_->buckets, table_->buckets_size,
+              table_->buckets_num,
+              static_cast<uint32_t>(options_.max_bucket_size),
+              static_cast<uint32_t>(options_.dim), batch_keys, values, scores,
+              n, global_epoch_, outcomes);
+          Selector::select_kernel(kernelParams, stream);
+        } else {
+          using Selector =
+              SelectUpsertKernelWithIO<key_type, value_type, score_type,
+                                       evict_strategy_>;
+          Selector::execute_kernel(load_factor, options_.block_size,
+                                   options_.max_bucket_size,
+                                   table_->buckets_num, options_.dim, stream, n,
+                                   d_table_, table_->buckets, batch_keys,
+                                   reinterpret_cast<const value_type*>(values),
+                                   scores, global_epoch_, batch_unique);
+        }
+      };
+      if (dedup_upsert_batch<evict_strategy_>(n, unique_key)) {
+        // Elect the last occurrence of each key, then take the unique path.
+        const size_t slots = BatchDedup::capacity(n);
+        MultiVector<key_type, uint32_t, uint32_t, key_type> mv(slots, slots, n,
+                                                               n);
+        const size_type dev_ws_size = mv.total_size();
+        auto dev_ws{dev_mem_pool_->get_workspace<1>(dev_ws_size, stream)};
+        auto temp_storage = dev_ws.get<uint8_t*>(0);
+        auto set_keys = get_vector<0>(mv, temp_storage);
+        auto set_last = get_vector<1>(mv, temp_storage);
+        auto key_slots = get_vector<2>(mv, temp_storage);
+        auto representatives = get_vector<3>(mv, temp_storage);
+        launch_batch_dedup<key_type>(keys, n, set_keys, set_last, key_slots,
+                                     representatives, stream);
+        upsert(representatives, true);
       } else {
-        using Selector = SelectUpsertKernelWithIO<key_type, value_type,
-                                                  score_type, evict_strategy_>;
-        Selector::execute_kernel(
-            load_factor, options_.block_size, options_.max_bucket_size,
-            table_->buckets_num, options_.dim, stream, n, d_table_,
-            table_->buckets, keys, reinterpret_cast<const value_type*>(values),
-            scores, global_epoch_, unique_key);
+        upsert(keys, unique_key);
       }
     } else {
       auto sortOp = SortPairOp<uintptr_t, int>();
@@ -3993,6 +4028,19 @@ class HashTable : public HashTableBase<K, V, S> {
 
   inline bool is_memory_mode() const noexcept {
     return options_.table_mode == TableMode::kMemory;
+  }
+
+  // Whether a single-bucket HBM upsert with possibly repeated keys first
+  // elects one occurrence per key and then runs the unique-key kernels.
+  // LFU-family strategies add every occurrence's increment and keep the
+  // claim-based path. So do tables without the API lock: their concurrent
+  // upserts can share keys across batches, which only the claims coordinate.
+  template <int AppliedStrategy>
+  inline bool dedup_upsert_batch(size_type n, bool unique_key) const noexcept {
+    return !unique_key && options_.api_lock &&
+           AppliedStrategy != EvictStrategy::kLfu &&
+           AppliedStrategy != EvictStrategy::kEpochLfu &&
+           n <= BatchDedup::kMaxBatch;
   }
 
   /**

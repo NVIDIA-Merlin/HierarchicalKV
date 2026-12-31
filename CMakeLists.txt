@@ -117,6 +117,10 @@ add_executable(non_unique_fallback_test tests/non_unique_fallback_test.cc.cu)
 set_target_properties(non_unique_fallback_test PROPERTIES CUDA_ARCHITECTURES OFF)
 target_link_libraries(non_unique_fallback_test gtest_main)
 
+add_executable(batch_dedup_upsert_test tests/batch_dedup_upsert_test.cc.cu)
+set_target_properties(batch_dedup_upsert_test PROPERTIES CUDA_ARCHITECTURES OFF)
+target_link_libraries(batch_dedup_upsert_test gtest_main)
+
 add_executable(fast_bucket_div_test tests/fast_bucket_div_test.cc.cu)
 set_target_properties(fast_bucket_div_test PROPERTIES CUDA_ARCHITECTURES OFF)
 target_link_libraries(fast_bucket_div_test gtest_main)
