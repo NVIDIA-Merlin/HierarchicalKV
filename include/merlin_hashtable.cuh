@@ -3121,16 +3121,18 @@ class HashTable : public HashTableBase<K, V, S> {
   /*
    * Shared body of the find_and_assign_scores family. `miss` runs for every
    * non-reserved missed key (see launch_find_and_assign_scores).
-   * `reps_only_override` (0: no, 1: yes, -1: default) and `force_dedup` select
-   * alternative internal schedules for comparison only.
+   * `reps_only_override` (0: no, 1: yes, -1: default), `force_dedup`, `Tile`
+   * and `occupancy_smem` select alternative internal schedules for
+   * comparison only.
    */
-  template <bool ConstantScore, class Miss = FindAndAssignIgnoreMiss>
+  template <bool ConstantScore, class Miss = FindAndAssignIgnoreMiss,
+            uint32_t Tile = 8>
   void find_and_assign_scores_impl(
       const size_type n, const key_type* keys, value_type* values, bool* founds,
       const score_type* scores, const score_type constant_score,
       score_type* assigned_scores, cudaStream_t stream, bool unique_key,
       const Miss& miss = Miss(), int reps_only_override = -1,
-      bool force_dedup = false) {
+      bool force_dedup = false, size_t occupancy_smem = 0) {
     const auto supported = [this]() {
       return !is_memory_mode() && is_fast_mode() &&
              options_.max_bucket_size == 128;
@@ -3181,10 +3183,11 @@ class HashTable : public HashTableBase<K, V, S> {
     const bool reps_only =
         reps_only_override < 0 ? key_lock : reps_only_override != 0;
     launch_find_and_assign_scores<key_type, value_type, score_type,
-                                  evict_strategy, ConstantScore, Miss>(
+                                  evict_strategy, ConstantScore, Miss, Tile>(
         table_->buckets, table_->buckets_num, options_.dim, keys, values,
         founds, scores, constant_score, assigned_scores, global_epoch_,
-        dedup_set, dedup_slots, n, key_lock, reps_only, stream, miss);
+        dedup_set, dedup_slots, n, key_lock, reps_only, stream, miss,
+        occupancy_smem);
     CudaCheckError();
   }
 

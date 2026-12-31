@@ -65,12 +65,15 @@ struct FindAndAssignIgnoreMiss {
   }
 };
 
+// A tile of TILE lanes serves one request; each lane compares
+// 128 / TILE digests, loaded as one vector.
+template <uint32_t TILE>
 struct FindAndAssignLayout {
-  static constexpr uint32_t kTile = 8;
   static constexpr uint32_t kBucketSlots = 128;
-  static constexpr uint32_t kDigestsPerLane = kBucketSlots / kTile;
+  static constexpr uint32_t kDigestsPerLane = kBucketSlots / TILE;
+  static constexpr uint32_t kWords = kDigestsPerLane / 4;
   static constexpr int kBlock = 256;
-  static_assert(kDigestsPerLane == sizeof(uint4), "one uint4 per lane");
+  static_assert(TILE == 8 || TILE == 16 || TILE == 32, "tile of 8, 16, 32");
 };
 
 template <class VecV, class V, class Tile>
@@ -85,19 +88,27 @@ __device__ __forceinline__ void find_and_assign_copy_row(const Tile& g,
 // Returns the slot of `key` in `bucket` on every lane, or -1. With
 // ReportBusy, `busy` tells whether a slot with a matching digest was locked,
 // so a miss may be a key held by a concurrent operation.
-template <bool ReportBusy, class K, class V, class S, class Tile>
+template <bool ReportBusy, uint32_t TILE, class K, class V, class S, class Tile>
 __device__ __forceinline__ int find_and_assign_probe(
     const Tile& g, const Bucket<K, V, S>* bucket, const K key,
     const VecD_Comp target, bool& busy) {
-  using Layout = FindAndAssignLayout;
+  using Layout = FindAndAssignLayout<TILE>;
   const uint32_t rank = g.thread_rank();
-  const uint4 digests = *reinterpret_cast<const uint4*>(
-      bucket->digests_ + rank * Layout::kDigestsPerLane);
-  const uint32_t words[4] = {digests.x, digests.y, digests.z, digests.w};
+  const D* lane_digests = bucket->digests_ + rank * Layout::kDigestsPerLane;
+  uint32_t words[Layout::kWords];
+  if constexpr (Layout::kWords == 4) {
+    const uint4 d = *reinterpret_cast<const uint4*>(lane_digests);
+    words[0] = d.x, words[1] = d.y, words[2] = d.z, words[3] = d.w;
+  } else if constexpr (Layout::kWords == 2) {
+    const uint2 d = *reinterpret_cast<const uint2*>(lane_digests);
+    words[0] = d.x, words[1] = d.y;
+  } else {
+    words[0] = *reinterpret_cast<const uint32_t*>(lane_digests);
+  }
   int pos = -1;
   bool locked = false;
 #pragma unroll
-  for (int w = 0; w < 4; ++w) {
+  for (int w = 0; w < int(Layout::kWords); ++w) {
     uint32_t match = __vcmpeq4(words[w], target) & 0x01010101u;
     while (match != 0 && pos < 0) {
       const int byte = (__ffs(match) - 1) >> 3;
@@ -129,7 +140,7 @@ __device__ __forceinline__ void find_and_assign_update_score(
 }
 
 template <class K, class V, class S, int Strategy, bool ConstantScore,
-          bool KeyLock, class VecV, class Miss>
+          bool KeyLock, uint32_t TILE, class VecV, class Miss>
 __global__ void find_and_assign_scores_kernel(
     Bucket<K, V, S>* __restrict buckets, const HkvFastBucketDiv bucket_div,
     const size_t dim, const size_t vec_dim, const K* __restrict keys,
@@ -138,7 +149,6 @@ __global__ void find_and_assign_scores_kernel(
     const BatchDedup::Word* __restrict dedup_set,
     const uint32_t* __restrict dedup_slots, const bool reps_only,
     const size_t N, const Miss miss) {
-  constexpr uint32_t TILE = FindAndAssignLayout::kTile;
   auto g = cg::tiled_partition<TILE>(cg::this_thread_block());
   for (size_t t = size_t(blockIdx.x) * blockDim.x + threadIdx.x; t < N;
        t += size_t(blockDim.x) * gridDim.x) {
@@ -177,7 +187,7 @@ __global__ void find_and_assign_scores_kernel(
       if (!reserved) {
         bool busy = false;
         const int pos =
-            find_and_assign_probe<false>(g, bucket, key, target, busy);
+            find_and_assign_probe<false, TILE>(g, bucket, key, target, busy);
         if (pos >= 0) {
           found = true;
           find_and_assign_copy_row<VecV>(g, bucket->vectors + pos * dim, row,
@@ -204,7 +214,7 @@ __global__ void find_and_assign_scores_kernel(
         if (done) continue;
         bool busy = false;
         const int pos =
-            find_and_assign_probe<true>(g, bucket, key, target, busy);
+            find_and_assign_probe<true, TILE>(g, bucket, key, target, busy);
         if (pos < 0) {
           if (busy) continue;  // Wait for the holder, as assign_scores does.
           miss(g, idx, key, row, dim);
@@ -241,13 +251,12 @@ __global__ void find_and_assign_scores_kernel(
 
 // Gives every non-elected request its representative's found flag and row.
 // A request whose representative missed calls `miss` itself.
-template <class K, class V, class VecV, class Miss>
+template <class K, class V, uint32_t TILE, class VecV, class Miss>
 __global__ void find_and_assign_broadcast_kernel(
     const K* __restrict keys, V* __restrict values, bool* __restrict founds,
     const size_t dim, const size_t vec_dim,
     const BatchDedup::Word* __restrict dedup_set,
     const uint32_t* __restrict dedup_slots, const size_t N, const Miss miss) {
-  constexpr uint32_t TILE = FindAndAssignLayout::kTile;
   auto g = cg::tiled_partition<TILE>(cg::this_thread_block());
   for (size_t t = size_t(blockIdx.x) * blockDim.x + threadIdx.x; t < N;
        t += size_t(blockDim.x) * gridDim.x) {
@@ -275,20 +284,20 @@ __global__ void find_and_assign_broadcast_kernel(
  * `constant_score` at every index.
  */
 template <class K, class V, class S, int Strategy, bool ConstantScore,
-          class Miss = FindAndAssignIgnoreMiss>
+          class Miss = FindAndAssignIgnoreMiss, uint32_t TILE = 8>
 void launch_find_and_assign_scores(
     Bucket<K, V, S>* buckets, const size_t buckets_num, const size_t dim,
     const K* keys, V* values, bool* founds, const S* scores,
     const S constant_score, S* assigned_scores, const S epoch,
     const BatchDedup::Word* dedup_set, const uint32_t* dedup_slots,
     const size_t n, const bool key_lock, bool reps_only, cudaStream_t stream,
-    const Miss miss = Miss()) {
-  using Layout = FindAndAssignLayout;
+    const Miss miss = Miss(), const size_t occupancy_smem = 0) {
+  using Layout = FindAndAssignLayout<TILE>;
   if (n == 0) return;
   if (dedup_slots == nullptr) reps_only = false;
   if (key_lock && dedup_slots != nullptr) reps_only = true;
   const HkvFastBucketDiv div(buckets_num);
-  const size_t N = n * Layout::kTile;
+  const size_t N = n * TILE;
   const size_t grid = SAFE_GET_GRID_SIZE(N, Layout::kBlock);
   const size_t row_bytes = dim * sizeof(V);
   const bool wide = row_bytes % sizeof(uint4) == 0 &&
@@ -297,14 +306,21 @@ void launch_find_and_assign_scores(
     using VecV = decltype(vec_tag);
     constexpr bool KeyLock = decltype(lock_tag)::value;
     const size_t vec_dim = row_bytes / sizeof(VecV);
-    find_and_assign_scores_kernel<K, V, S, Strategy, ConstantScore, KeyLock,
-                                  VecV, Miss>
-        <<<grid, Layout::kBlock, 0, stream>>>(
-            buckets, div, dim, vec_dim, keys, values, founds, scores,
-            constant_score, assigned_scores, epoch, dedup_set, dedup_slots,
-            reps_only, N, miss);
+    auto kernel =
+        find_and_assign_scores_kernel<K, V, S, Strategy, ConstantScore, KeyLock,
+                                      TILE, VecV, Miss>;
+    // Unused dynamic shared memory only caps the resident blocks per SM.
+    if (occupancy_smem > 48 * 1024) {
+      CUDA_CHECK(cudaFuncSetAttribute(
+          kernel, cudaFuncAttributeMaxDynamicSharedMemorySize,
+          static_cast<int>(occupancy_smem)));
+    }
+    kernel<<<grid, Layout::kBlock, occupancy_smem, stream>>>(
+        buckets, div, dim, vec_dim, keys, values, founds, scores,
+        constant_score, assigned_scores, epoch, dedup_set, dedup_slots,
+        reps_only, N, miss);
     if (reps_only) {
-      find_and_assign_broadcast_kernel<K, V, VecV, Miss>
+      find_and_assign_broadcast_kernel<K, V, TILE, VecV, Miss>
           <<<grid, Layout::kBlock, 0, stream>>>(keys, values, founds, dim,
                                                 vec_dim, dedup_set, dedup_slots,
                                                 N, miss);
