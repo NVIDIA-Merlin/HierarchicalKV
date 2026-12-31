@@ -2982,6 +2982,214 @@ class HashTable : public HashTableBase<K, V, S> {
   }
 
   /**
+   * @brief Searches the table for the keys, copies the value of every key
+   * that is found and assigns it a new score, in one pass.
+   *
+   * The table must keep its values in device memory (`is_fast_mode`), use
+   * one bucket per key (not `TableMode::kMemory`) and hold 128 slots per
+   * bucket; otherwise the call throws.
+   *
+   * A found key gets its score updated as `assign_scores` would update it,
+   * once per call even if the key repeats in the batch: by its last
+   * occurrence's score for `kCustomized`, by its last occurrence's increment
+   * for `kLfu` and `kEpochLfu`, and by the device clock (and global epoch)
+   * for `kLru` and `kEpochLru`. Every occurrence of a found key gets the value
+   * and `true` in @p founds. A missed key, including a reserved key, gets
+   * `false` and its row of @p values is left unchanged. No key is inserted.
+   *
+   * With the API lock, the call excludes every other API call of the table
+   * while it runs (like `insert_or_assign`), so values are copied without
+   * locking keys. Without it, each score update and value copy holds the
+   * key's slot lock, and a slot held by a concurrent operation is waited
+   * for, as in `assign_scores`.
+   *
+   * @param n Number of keys.
+   * @param keys The keys on GPU-accessible memory with shape (n).
+   * @param values The output values on GPU-accessible memory with shape
+   * (n, DIM).
+   * @param founds The output flags on GPU-accessible memory with shape (n).
+   * @param scores The scores (or increments) on GPU-accessible memory with
+   * shape (n), with the same rules as for `assign_scores`: `nullptr` for
+   * `kLru` and `kEpochLru`, required for the other strategies.
+   * @param stream The CUDA stream that is used to execute the operation.
+   * @param unique_key If all keys in the same batch are unique.
+   * @parblock
+   * With `unique_key=false`, repeated keys are detected with a temporary set
+   * of 36 to 68 bytes per key in device workspace, for at most 2^30 keys.
+   * Larger non-unique batches throw. With the API lock and `kLru` or
+   * `kEpochLru`, no set is needed: every occurrence may store the time.
+   * @endparblock
+   */
+  void find_and_assign_scores(const size_type n,
+                              const key_type* keys,                // (n)
+                              value_type* values,                  // (n, DIM)
+                              bool* founds,                        // (n)
+                              const score_type* scores = nullptr,  // (n)
+                              cudaStream_t stream = 0, bool unique_key = true) {
+    find_and_assign_scores_impl<false>(n, keys, values, founds, scores,
+                                       score_type{}, nullptr, stream,
+                                       unique_key);
+  }
+
+  /**
+   * @brief `find_and_assign_scores` that also fills the row of every missed
+   * key in the same kernel, for example from a backing store.
+   *
+   * @p on_miss is a device functor that is called for every occurrence of a
+   * missed key that is not reserved, by all threads of a tile of 8 threads:
+   * @code
+   * template <class Tile>
+   * __device__ void operator()(const Tile& g, size_t index, const K& key,
+   *                            V* row, size_t dim) const;
+   * @endcode
+   * `row` is `values + index * dim`. The threads may split the row with
+   * `g.thread_rank()` and `g.size()`. The functor must not access the table.
+   * @p founds still reports `false` for such keys.
+   */
+  template <typename MissHandler>
+  void find_and_assign_scores(const size_type n,
+                              const key_type* keys,      // (n)
+                              value_type* values,        // (n, DIM)
+                              bool* founds,              // (n)
+                              const score_type* scores,  // (n)
+                              cudaStream_t stream, bool unique_key,
+                              const MissHandler& on_miss) {
+    find_and_assign_scores_impl<false, MissHandler>(
+        n, keys, values, founds, scores, score_type{}, nullptr, stream,
+        unique_key, on_miss);
+  }
+
+  /**
+   * @brief `find_and_assign_scores` with one score for every key, for
+   * `EvictStrategy::kCustomized` tables.
+   *
+   * Every found key gets @p score. If @p assigned_scores is not `nullptr`, it
+   * receives @p score at every index (n entries), so the same keys can be
+   * passed to `insert_or_assign` afterwards without a separate fill. With the
+   * API lock, repeated keys need no workspace: all their occurrences store
+   * the same score.
+   *
+   * @param n Number of keys.
+   * @param keys The keys on GPU-accessible memory with shape (n).
+   * @param values The output values on GPU-accessible memory with shape
+   * (n, DIM).
+   * @param founds The output flags on GPU-accessible memory with shape (n).
+   * @param score The score assigned to every found key.
+   * @param assigned_scores Optional output on GPU-accessible memory with shape
+   * (n).
+   * @param stream The CUDA stream that is used to execute the operation.
+   * @param unique_key If all keys in the same batch are unique.
+   */
+  void find_and_assign_scores_constant(const size_type n,
+                                       const key_type* keys,  // (n)
+                                       value_type* values,    // (n, DIM)
+                                       bool* founds,          // (n)
+                                       const score_type score,
+                                       score_type* assigned_scores = nullptr,
+                                       cudaStream_t stream = 0,
+                                       bool unique_key = true) {
+    MERLIN_CHECK(evict_strategy == EvictStrategy::kCustomized,
+                 "find_and_assign_scores_constant requires "
+                 "EvictStrategy::kCustomized.");
+    find_and_assign_scores_impl<true>(n, keys, values, founds, nullptr, score,
+                                      assigned_scores, stream, unique_key);
+  }
+
+  /**
+   * @brief `find_and_assign_scores_constant` that also fills the row of every
+   * missed key in the same kernel; @p on_miss is as for
+   * `find_and_assign_scores`.
+   */
+  template <typename MissHandler>
+  void find_and_assign_scores_constant(const size_type n,
+                                       const key_type* keys,  // (n)
+                                       value_type* values,    // (n, DIM)
+                                       bool* founds,          // (n)
+                                       const score_type score,
+                                       score_type* assigned_scores,
+                                       cudaStream_t stream, bool unique_key,
+                                       const MissHandler& on_miss) {
+    MERLIN_CHECK(evict_strategy == EvictStrategy::kCustomized,
+                 "find_and_assign_scores_constant requires "
+                 "EvictStrategy::kCustomized.");
+    find_and_assign_scores_impl<true, MissHandler>(
+        n, keys, values, founds, nullptr, score, assigned_scores, stream,
+        unique_key, on_miss);
+  }
+
+ private:
+  /*
+   * Shared body of the find_and_assign_scores family. `miss` runs for every
+   * non-reserved missed key (see launch_find_and_assign_scores).
+   * `reps_only_override` (0: no, 1: yes, -1: default) and `force_dedup` select
+   * alternative internal schedules for comparison only.
+   */
+  template <bool ConstantScore, class Miss = FindAndAssignIgnoreMiss>
+  void find_and_assign_scores_impl(
+      const size_type n, const key_type* keys, value_type* values, bool* founds,
+      const score_type* scores, const score_type constant_score,
+      score_type* assigned_scores, cudaStream_t stream, bool unique_key,
+      const Miss& miss = Miss(), int reps_only_override = -1,
+      bool force_dedup = false) {
+    const auto supported = [this]() {
+      return !is_memory_mode() && is_fast_mode() &&
+             options_.max_bucket_size == 128;
+    };
+    MERLIN_CHECK(supported(),
+                 "find_and_assign_scores requires values in device memory, "
+                 "one bucket per key and 128-slot buckets.");
+    if (n == 0) return;
+    MERLIN_CHECK(keys != nullptr && values != nullptr && founds != nullptr,
+                 "find_and_assign_scores requires keys, values and founds.");
+    if (!ConstantScore) check_evict_strategy(scores);
+
+    const bool key_lock = !options_.api_lock;
+    // Without key locks, repeated stores of the same score, or of the
+    // current time, leave the same result as one store.
+    constexpr bool kIdempotent = ConstantScore ||
+                                 evict_strategy == EvictStrategy::kLru ||
+                                 evict_strategy == EvictStrategy::kEpochLru;
+    const bool dedup = !unique_key && (key_lock || !kIdempotent || force_dedup);
+    MERLIN_CHECK(!dedup || n <= BatchDedup::kMaxBatch,
+                 "find_and_assign_scores supports at most 2^30 keys with "
+                 "unique_key=false.");
+
+    // Marking reads only the keys and pooled workspace, so it is queued
+    // before the API lock, as in insert_or_assign.
+    typename DeviceMemoryPool::template StaticWorkspace<1> dedup_ws;
+    BatchDedup::Word* dedup_set = nullptr;
+    uint32_t* dedup_slots = nullptr;
+    if (dedup) {
+      MultiVector<BatchDedup::Word, uint32_t> mv(BatchDedup::capacity(n), n);
+      dedup_ws = dev_mem_pool_->get_workspace<1>(mv.total_size(), stream);
+      auto temp_storage = dedup_ws.template get<uint8_t*>(0);
+      dedup_set = get_vector<0>(mv, temp_storage);
+      dedup_slots = get_vector<1>(mv, temp_storage);
+      launch_batch_dedup_mark<key_type>(keys, n, dedup_set, dedup_slots,
+                                        stream);
+    }
+
+    std::unique_ptr<insert_unique_lock> lock_ptr;
+    if (options_.api_lock) {
+      lock_ptr = std::make_unique<insert_unique_lock>(mutex_, stream);
+    }
+    // Capacity changes take the API lock; check the layout again under it.
+    MERLIN_CHECK(supported(),
+                 "find_and_assign_scores requires values in device memory, "
+                 "one bucket per key and 128-slot buckets.");
+
+    const bool reps_only =
+        reps_only_override < 0 ? key_lock : reps_only_override != 0;
+    launch_find_and_assign_scores<key_type, value_type, score_type,
+                                  evict_strategy, ConstantScore, Miss>(
+        table_->buckets, table_->buckets_num, options_.dim, keys, values,
+        founds, scores, constant_score, assigned_scores, global_epoch_,
+        dedup_set, dedup_slots, n, key_lock, reps_only, stream, miss);
+    CudaCheckError();
+  }
+
+ public:
+  /**
    * @brief Checks if there are elements with key equivalent to `keys` in the
    * table.
    *

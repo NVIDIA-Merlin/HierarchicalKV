@@ -24,6 +24,7 @@
 #include "core_kernels/accum_or_assign.cuh"
 #include "core_kernels/batch_dedup.cuh"
 #include "core_kernels/contains.cuh"
+#include "core_kernels/find_and_assign_scores.cuh"
 #include "core_kernels/find_or_insert.cuh"
 #include "core_kernels/find_ptr_or_insert.cuh"
 #include "core_kernels/kernel_utils.cuh"

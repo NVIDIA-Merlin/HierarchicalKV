@@ -121,6 +121,10 @@ add_executable(batch_dedup_upsert_test tests/batch_dedup_upsert_test.cc.cu)
 set_target_properties(batch_dedup_upsert_test PROPERTIES CUDA_ARCHITECTURES OFF)
 target_link_libraries(batch_dedup_upsert_test gtest_main)
 
+add_executable(find_and_assign_scores_test tests/find_and_assign_scores_test.cc.cu)
+set_target_properties(find_and_assign_scores_test PROPERTIES CUDA_ARCHITECTURES OFF)
+target_link_libraries(find_and_assign_scores_test gtest_main)
+
 add_executable(fast_bucket_div_test tests/fast_bucket_div_test.cc.cu)
 set_target_properties(fast_bucket_div_test PROPERTIES CUDA_ARCHITECTURES OFF)
 target_link_libraries(fast_bucket_div_test gtest_main)
