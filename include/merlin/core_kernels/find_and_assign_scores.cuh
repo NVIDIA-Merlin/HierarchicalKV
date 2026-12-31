@@ -27,11 +27,11 @@ namespace merlin {
  * Fused lookup, score refresh and value copy for single-bucket tables whose
  * values are in HBM and whose buckets hold 128 slots.
  *
- * An 8-lane tile serves one request. Each lane compares 16 of the bucket's
- * 128 digests with the request's digest and checks the keys behind its
- * matches, so a lookup reads the 128-byte digest row and about one key
- * instead of scanning keys. A hit copies the value row and, if the request
- * is elected, updates the score.
+ * A tile of TILE (8, 16 or 32) lanes serves one request. Each lane compares
+ * 128 / TILE of the bucket's digests with the request's digest and checks
+ * the keys behind its matches, so a lookup reads the 128-byte digest row and
+ * about one key instead of scanning keys. A hit copies the value row and, if
+ * the request is elected, updates the score.
  *
  * Elected requests: with `dedup_slots`, a request is elected when its set
  * word (from batch deduplication) holds its own index, i.e. it is the last
@@ -47,10 +47,10 @@ namespace merlin {
  *   in between. A slot with a matching digest that another operation holds
  *   is retried rather than reported as a miss.
  *
- * With `reps_only`, non-elected requests do nothing here; the broadcast
- * kernel then copies their representative's result. KeyLock=true requires
- * `reps_only` whenever `dedup_slots` is given, because a non-elected request
- * could otherwise see its own representative's lock as a miss.
+ * With `reps_only` (KeyLock=true with `dedup_slots`), non-elected requests
+ * do nothing here; the broadcast kernel then copies their representative's
+ * result. Otherwise a non-elected request could see its own
+ * representative's lock as a miss.
  *
  * Misses (and only non-reserved misses) call `miss(g, idx, key, row, dim)`,
  * which by default leaves the output row untouched. Reserved keys report a
@@ -277,25 +277,26 @@ __global__ void find_and_assign_broadcast_kernel(
 }
 
 /*
- * Launches the fused kernel on `stream` (and, with `reps_only`, the
- * broadcast kernel). `dedup_set`/`dedup_slots` come from
+ * Launches the fused kernel on `stream` (and, with `key_lock` and
+ * `dedup_slots`, the broadcast kernel). `dedup_set`/`dedup_slots` come from
  * launch_batch_dedup_mark on the same keys, or are both nullptr. With
  * ConstantScore, `assigned_scores` (if not nullptr) receives
  * `constant_score` at every index.
  */
 template <class K, class V, class S, int Strategy, bool ConstantScore,
           class Miss = FindAndAssignIgnoreMiss, uint32_t TILE = 8>
-void launch_find_and_assign_scores(
-    Bucket<K, V, S>* buckets, const size_t buckets_num, const size_t dim,
-    const K* keys, V* values, bool* founds, const S* scores,
-    const S constant_score, S* assigned_scores, const S epoch,
-    const BatchDedup::Word* dedup_set, const uint32_t* dedup_slots,
-    const size_t n, const bool key_lock, bool reps_only, cudaStream_t stream,
-    const Miss miss = Miss(), const size_t occupancy_smem = 0) {
+void launch_find_and_assign_scores(Bucket<K, V, S>* buckets,
+                                   const size_t buckets_num, const size_t dim,
+                                   const K* keys, V* values, bool* founds,
+                                   const S* scores, const S constant_score,
+                                   S* assigned_scores, const S epoch,
+                                   const BatchDedup::Word* dedup_set,
+                                   const uint32_t* dedup_slots, const size_t n,
+                                   const bool key_lock, cudaStream_t stream,
+                                   const Miss miss = Miss()) {
   using Layout = FindAndAssignLayout<TILE>;
   if (n == 0) return;
-  if (dedup_slots == nullptr) reps_only = false;
-  if (key_lock && dedup_slots != nullptr) reps_only = true;
+  const bool reps_only = key_lock && dedup_slots != nullptr;
   const HkvFastBucketDiv div(buckets_num);
   const size_t N = n * TILE;
   const size_t grid = SAFE_GET_GRID_SIZE(N, Layout::kBlock);
@@ -306,19 +307,12 @@ void launch_find_and_assign_scores(
     using VecV = decltype(vec_tag);
     constexpr bool KeyLock = decltype(lock_tag)::value;
     const size_t vec_dim = row_bytes / sizeof(VecV);
-    auto kernel =
-        find_and_assign_scores_kernel<K, V, S, Strategy, ConstantScore, KeyLock,
-                                      TILE, VecV, Miss>;
-    // Unused dynamic shared memory only caps the resident blocks per SM.
-    if (occupancy_smem > 48 * 1024) {
-      CUDA_CHECK(cudaFuncSetAttribute(
-          kernel, cudaFuncAttributeMaxDynamicSharedMemorySize,
-          static_cast<int>(occupancy_smem)));
-    }
-    kernel<<<grid, Layout::kBlock, occupancy_smem, stream>>>(
-        buckets, div, dim, vec_dim, keys, values, founds, scores,
-        constant_score, assigned_scores, epoch, dedup_set, dedup_slots,
-        reps_only, N, miss);
+    find_and_assign_scores_kernel<K, V, S, Strategy, ConstantScore, KeyLock,
+                                  TILE, VecV, Miss>
+        <<<grid, Layout::kBlock, 0, stream>>>(
+            buckets, div, dim, vec_dim, keys, values, founds, scores,
+            constant_score, assigned_scores, epoch, dedup_set, dedup_slots,
+            reps_only, N, miss);
     if (reps_only) {
       find_and_assign_broadcast_kernel<K, V, TILE, VecV, Miss>
           <<<grid, Layout::kBlock, 0, stream>>>(keys, values, founds, dim,

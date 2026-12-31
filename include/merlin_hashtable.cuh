@@ -3036,7 +3036,7 @@ class HashTable : public HashTableBase<K, V, S> {
    * key in the same kernel, for example from a backing store.
    *
    * @p on_miss is a device functor that is called for every occurrence of a
-   * missed key that is not reserved, by all threads of a tile of 8 threads:
+   * missed key that is not reserved, by all 32 threads of a warp-sized tile:
    * @code
    * template <class Tile>
    * __device__ void operator()(const Tile& g, size_t index, const K& key,
@@ -3054,7 +3054,7 @@ class HashTable : public HashTableBase<K, V, S> {
                               const score_type* scores,  // (n)
                               cudaStream_t stream, bool unique_key,
                               const MissHandler& on_miss) {
-    find_and_assign_scores_impl<false, MissHandler>(
+    find_and_assign_scores_impl<false, MissHandler, kMissHandlerTile>(
         n, keys, values, founds, scores, score_type{}, nullptr, stream,
         unique_key, on_miss);
   }
@@ -3112,27 +3112,30 @@ class HashTable : public HashTableBase<K, V, S> {
     MERLIN_CHECK(evict_strategy == EvictStrategy::kCustomized,
                  "find_and_assign_scores_constant requires "
                  "EvictStrategy::kCustomized.");
-    find_and_assign_scores_impl<true, MissHandler>(
+    find_and_assign_scores_impl<true, MissHandler, kMissHandlerTile>(
         n, keys, values, founds, nullptr, score, assigned_scores, stream,
         unique_key, on_miss);
   }
 
  private:
+  // Lookups in device memory run fastest with 8 threads per key. With a
+  // handler that reads host-resident rows, one warp per key measured faster.
+  static constexpr uint32_t kMissHandlerTile = 32;
+
   /*
    * Shared body of the find_and_assign_scores family. `miss` runs for every
-   * non-reserved missed key (see launch_find_and_assign_scores).
-   * `reps_only_override` (0: no, 1: yes, -1: default), `force_dedup`, `Tile`
-   * and `occupancy_smem` select alternative internal schedules for
-   * comparison only.
+   * non-reserved missed key, on tiles of `Tile` threads (see
+   * launch_find_and_assign_scores).
    */
   template <bool ConstantScore, class Miss = FindAndAssignIgnoreMiss,
             uint32_t Tile = 8>
-  void find_and_assign_scores_impl(
-      const size_type n, const key_type* keys, value_type* values, bool* founds,
-      const score_type* scores, const score_type constant_score,
-      score_type* assigned_scores, cudaStream_t stream, bool unique_key,
-      const Miss& miss = Miss(), int reps_only_override = -1,
-      bool force_dedup = false, size_t occupancy_smem = 0) {
+  void find_and_assign_scores_impl(const size_type n, const key_type* keys,
+                                   value_type* values, bool* founds,
+                                   const score_type* scores,
+                                   const score_type constant_score,
+                                   score_type* assigned_scores,
+                                   cudaStream_t stream, bool unique_key,
+                                   const Miss& miss = Miss()) {
     const auto supported = [this]() {
       return !is_memory_mode() && is_fast_mode() &&
              options_.max_bucket_size == 128;
@@ -3151,7 +3154,7 @@ class HashTable : public HashTableBase<K, V, S> {
     constexpr bool kIdempotent = ConstantScore ||
                                  evict_strategy == EvictStrategy::kLru ||
                                  evict_strategy == EvictStrategy::kEpochLru;
-    const bool dedup = !unique_key && (key_lock || !kIdempotent || force_dedup);
+    const bool dedup = !unique_key && (key_lock || !kIdempotent);
     MERLIN_CHECK(!dedup || n <= BatchDedup::kMaxBatch,
                  "find_and_assign_scores supports at most 2^30 keys with "
                  "unique_key=false.");
@@ -3180,14 +3183,11 @@ class HashTable : public HashTableBase<K, V, S> {
                  "find_and_assign_scores requires values in device memory, "
                  "one bucket per key and 128-slot buckets.");
 
-    const bool reps_only =
-        reps_only_override < 0 ? key_lock : reps_only_override != 0;
     launch_find_and_assign_scores<key_type, value_type, score_type,
                                   evict_strategy, ConstantScore, Miss, Tile>(
         table_->buckets, table_->buckets_num, options_.dim, keys, values,
         founds, scores, constant_score, assigned_scores, global_epoch_,
-        dedup_set, dedup_slots, n, key_lock, reps_only, stream, miss,
-        occupancy_smem);
+        dedup_set, dedup_slots, n, key_lock, stream, miss);
     CudaCheckError();
   }
 

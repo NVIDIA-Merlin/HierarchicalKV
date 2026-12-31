@@ -563,77 +563,82 @@ struct FillMiss {
 // for repeats served by broadcast), and founds still report the miss.
 TEST_P(FindAndAssignScores, MissHandlerFillsEveryMissedOccurrence) {
   const bool api_lock = GetParam();
-  constexpr size_t dim = 32;
-  Table<EvictStrategy::kCustomized> table;
-  table.init(Options(128 * 32, dim, api_lock));
-  const auto resident_keys = Range(1, 2000);
-  const std::vector<S> initial(resident_keys.size(), 10);
-  Fill(table, resident_keys, dim, &initial);
-  const std::unordered_set<K> resident(resident_keys.begin(),
-                                       resident_keys.end());
   std::mt19937_64 rng(Seed());
-  for (bool constant : {false, true}) {
-    for (bool unique_key : {false, true}) {
-      SCOPED_TRACE(::testing::Message()
-                   << "constant " << constant << " unique_key " << unique_key);
-      std::vector<K> keys;
-      if (unique_key) {
-        keys = Range(1001, 2000);
-      } else {
-        keys.insert(keys.end(), 700, 5);
-        keys.insert(keys.end(), 900, 654321);
-        for (int i = 0; i < 4000; ++i) keys.push_back(1 + rng() % 4000);
-      }
-      keys.insert(keys.end(), 3, nv::merlin::DEFAULT_EMPTY_KEY);
-      std::shuffle(keys.begin(), keys.end(), rng);
-      const size_t n = keys.size();
-      std::vector<S> scores(n);
-      for (size_t i = 0; i < n; ++i) scores[i] = 500 + i;
-      Dev<K> k(keys);
-      Dev<V> v(n * dim);
-      Dev<bool> f(n);
-      Dev<S> ds(scores);
-      Dev<S> assigned(n);
-      Dev<unsigned long long> calls(1);
-      CUDA_CHECK(cudaMemset(v.p, kUntouched, n * dim * sizeof(V)));
-      CUDA_CHECK(cudaMemset(calls.p, 0, sizeof(unsigned long long)));
-      const FillMiss miss{calls.p};
-      if (constant)
-        table.find_and_assign_scores_constant(n, k.p, v.p, f.p, S(99),
-                                              assigned.p, 0, unique_key, miss);
-      else
-        table.find_and_assign_scores(n, k.p, v.p, f.p, ds.p, 0, unique_key,
-                                     miss);
-      CUDA_CHECK(cudaDeviceSynchronize());
-      const auto rows = v.get();
-      const auto found = f.get();
-      size_t missed = 0, failures = 0;
-      for (size_t i = 0; i < n && failures < 8; ++i) {
-        const K key = keys[i];
-        const bool hit = !IsReserved(key) && resident.count(key);
-        bool ok = bool(found[i]) == hit;
-        for (size_t j = 0; ok && j < dim; ++j) {
-          if (hit) {
-            ok = rows[i * dim + j] == Row(key, j);
-          } else if (!IsReserved(key)) {
-            ok = rows[i * dim + j] == -1.0f - Row(key, j);
-          } else {
-            unsigned char b[sizeof(V)];
-            std::memcpy(b, &rows[i * dim + j], sizeof(V));
-            for (unsigned char c : b) ok = ok && c == kUntouched;
-          }
+  // dim 7 copies rows element-wise; dim 32 copies 16-byte vectors.
+  for (size_t dim : {size_t(7), size_t(32)}) {
+    Table<EvictStrategy::kCustomized> table;
+    table.init(Options(128 * 32, dim, api_lock));
+    const auto resident_keys = Range(1, 2000);
+    const std::vector<S> initial(resident_keys.size(), 10);
+    Fill(table, resident_keys, dim, &initial);
+    const std::unordered_set<K> resident(resident_keys.begin(),
+                                         resident_keys.end());
+    for (bool constant : {false, true}) {
+      for (bool unique_key : {false, true}) {
+        SCOPED_TRACE(::testing::Message()
+                     << "dim " << dim << " constant " << constant
+                     << " unique_key " << unique_key);
+        std::vector<K> keys;
+        if (unique_key) {
+          keys = Range(1001, 2000);
+        } else {
+          keys.insert(keys.end(), 700, 5);
+          keys.insert(keys.end(), 900, 654321);
+          for (int i = 0; i < 4000; ++i) keys.push_back(1 + rng() % 4000);
         }
-        if (!hit && !IsReserved(key)) ++missed;
-        if (!ok && ++failures) ADD_FAILURE() << "index " << i << " key " << key;
-      }
-      EXPECT_EQ(calls.get()[0], missed);
-      const auto after = ExportScores(table, dim);
-      const auto last = LastOccurrence(keys);
-      for (K key : resident_keys) {
-        auto it = last.find(key);
-        const S want = it == last.end() ? after.at(key)
-                                        : (constant ? 99 : scores[it->second]);
-        EXPECT_EQ(after.at(key), want) << key;
+        keys.insert(keys.end(), 3, nv::merlin::DEFAULT_EMPTY_KEY);
+        std::shuffle(keys.begin(), keys.end(), rng);
+        const size_t n = keys.size();
+        std::vector<S> scores(n);
+        for (size_t i = 0; i < n; ++i) scores[i] = 500 + i;
+        Dev<K> k(keys);
+        Dev<V> v(n * dim);
+        Dev<bool> f(n);
+        Dev<S> ds(scores);
+        Dev<S> assigned(n);
+        Dev<unsigned long long> calls(1);
+        CUDA_CHECK(cudaMemset(v.p, kUntouched, n * dim * sizeof(V)));
+        CUDA_CHECK(cudaMemset(calls.p, 0, sizeof(unsigned long long)));
+        const FillMiss miss{calls.p};
+        if (constant)
+          table.find_and_assign_scores_constant(
+              n, k.p, v.p, f.p, S(99), assigned.p, 0, unique_key, miss);
+        else
+          table.find_and_assign_scores(n, k.p, v.p, f.p, ds.p, 0, unique_key,
+                                       miss);
+        CUDA_CHECK(cudaDeviceSynchronize());
+        const auto rows = v.get();
+        const auto found = f.get();
+        size_t missed = 0, failures = 0;
+        for (size_t i = 0; i < n && failures < 8; ++i) {
+          const K key = keys[i];
+          const bool hit = !IsReserved(key) && resident.count(key);
+          bool ok = bool(found[i]) == hit;
+          for (size_t j = 0; ok && j < dim; ++j) {
+            if (hit) {
+              ok = rows[i * dim + j] == Row(key, j);
+            } else if (!IsReserved(key)) {
+              ok = rows[i * dim + j] == -1.0f - Row(key, j);
+            } else {
+              unsigned char b[sizeof(V)];
+              std::memcpy(b, &rows[i * dim + j], sizeof(V));
+              for (unsigned char c : b) ok = ok && c == kUntouched;
+            }
+          }
+          if (!hit && !IsReserved(key)) ++missed;
+          if (!ok && ++failures)
+            ADD_FAILURE() << "index " << i << " key " << key;
+        }
+        EXPECT_EQ(calls.get()[0], missed);
+        const auto after = ExportScores(table, dim);
+        const auto last = LastOccurrence(keys);
+        for (K key : resident_keys) {
+          auto it = last.find(key);
+          const S want = it == last.end()
+                             ? after.at(key)
+                             : (constant ? 99 : scores[it->second]);
+          EXPECT_EQ(after.at(key), want) << key;
+        }
       }
     }
   }
