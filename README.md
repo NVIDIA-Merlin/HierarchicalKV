@@ -91,6 +91,21 @@ The `score_type` must be `uint64_t`. For more detail, please refer to [`class Ev
   - The `insert-like` APIs mean the APIs of `insert_or_assign`, `insert_and_evict`, `find_or_insert`, `accum_or_assign`, and `find_or_insert`. 
   - The `global_epoch` should be maintained by the caller and input as the input parameter of `insert-like` APIs.
 
+For a single-bucket table with values in device memory, pass
+`unique_key=false` to `insert_or_assign` when a batch can repeat keys.
+This path coordinates repeated keys with independent fingerprint claims and
+per-slot CAS until the updated key and payload are published. Fingerprint
+collisions and contention can reduce throughput. If different
+values are supplied for a repeated key, the final writer order is unspecified.
+The claim bitmap uses four bytes per bucket in a separate array beside
+the occupancy counters. It leaves the bucket descriptor layout unchanged.
+
+Use `unique_key=true` only when the batch contains distinct keys. For
+128-slot buckets with uint64 keys and scores and 16 FP32 values, the LRU
+TLPv2 path packs 16 digest comparisons into a candidate mask. It checks
+the full key before updating a hit and preserves the original probe order.
+Dual-bucket upserts require distinct keys.
+
 ### Configuration Options
 
 It's recommended to keep the default configuration for the options ending with `*`.
@@ -107,9 +122,38 @@ It's recommended to keep the default configuration for the options ending with `
 | __io_block_size*__         | int    | 1024    | The block size for IO CUDA kernels.                   |
 | __device_id*__             | int    | -1      | The ID of device. Managed internally when set to `-1` |
 | __io_by_cpu*__             | bool   | false   | The flag indicating if the CPU handles IO.            |
+| __optimize_low_load_find__ | bool   | false   | Opt in to full-vector lookup specialization for uint64 keys and 32 float values in 128-slot HBM buckets. |
+| __optimize_low_load_metadata__ | bool | false | Opt in to the fixed-layout 8 MiB key-pointer view and a lookup-scoped L2 hint. |
 | __reserved_key_start_bit__ | int    | 0       | The start bit offset of reserved key in the 64 bit    |
 
 - Fore more details refer to [`struct HashTableOptions`](https://github.com/NVIDIA-Merlin/HierarchicalKV/blob/master/include/merlin_hashtable.cuh#L60).
+
+#### Lookup options
+
+`optimize_low_load_find` selects a four-thread lookup and vectorized copy for
+single-bucket HBM tables with `uint64_t` keys, `float[32]` values, 128-slot
+buckets, and a power-of-two bucket count. Use it for low-load tables; occupancy
+is not estimated automatically. Both lookup options default to `false`.
+
+`optimize_low_load_metadata` additionally requires a fixed 128 Mi-slot
+table with eight 2 GiB HBM value slices. For short probes at low occupancy,
+reading a full bucket descriptor can cost more than checking the candidate
+keys. This layout needs just one key pointer per bucket (8 MiB in total).
+The kernel derives the value address from the bucket index and the eight
+slice bases. `LowLoadLookupLayout` defines the geometry and eligibility.
+
+The view requires CUDA 11.7+, API locking, an unused default-stream access
+policy window at initialization and at least 8 MiB of existing persisting-L2
+budget. Check activation with `using_low_load_metadata()`. Only lookups on
+stream 0 use the view. CUDA 11.8+ applies the L2 hint to that kernel launch
+alone. CUDA 11.7 uses the view without the hint. Other streams and layouts
+use the existing fallback paths.
+
+`reset_low_load_metadata()`, growth and destruction release the view. HKV
+leaves stream attributes, the L2 budget and context-wide cache management to
+the application. With per-thread default streams, no policy needs to be
+restored on the thread that initialized the table. Select the same device
+and context before releasing the table from another thread.
 
 #### Reserved Keys
 - By default, the keys of `0xFFFFFFFFFFFFFFFD`, `0xFFFFFFFFFFFFFFFE`, and `0xFFFFFFFFFFFFFFFF` are reserved for internal using.

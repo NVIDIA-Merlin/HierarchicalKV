@@ -109,6 +109,30 @@ target_compile_features(merlin_hashtable_test PUBLIC cxx_std_14)
 set_target_properties(merlin_hashtable_test PROPERTIES  CUDA_ARCHITECTURES OFF)
 TARGET_LINK_LIBRARIES(merlin_hashtable_test gtest_main)
 
+add_executable(packed_upsert_test tests/packed_upsert_test.cc.cu)
+set_target_properties(packed_upsert_test PROPERTIES CUDA_ARCHITECTURES OFF)
+target_link_libraries(packed_upsert_test gtest_main)
+
+add_executable(non_unique_fallback_test tests/non_unique_fallback_test.cc.cu)
+set_target_properties(non_unique_fallback_test PROPERTIES CUDA_ARCHITECTURES OFF)
+target_link_libraries(non_unique_fallback_test gtest_main)
+
+add_executable(batch_dedup_upsert_test tests/batch_dedup_upsert_test.cc.cu)
+set_target_properties(batch_dedup_upsert_test PROPERTIES CUDA_ARCHITECTURES OFF)
+target_link_libraries(batch_dedup_upsert_test gtest_main)
+
+add_executable(find_and_assign_scores_test tests/find_and_assign_scores_test.cc.cu)
+set_target_properties(find_and_assign_scores_test PROPERTIES CUDA_ARCHITECTURES OFF)
+target_link_libraries(find_and_assign_scores_test gtest_main)
+
+add_executable(fast_bucket_div_test tests/fast_bucket_div_test.cc.cu)
+set_target_properties(fast_bucket_div_test PROPERTIES CUDA_ARCHITECTURES OFF)
+target_link_libraries(fast_bucket_div_test gtest_main)
+
+add_executable(low_load_lookup_test tests/low_load_lookup_test.cc.cu)
+set_target_properties(low_load_lookup_test PROPERTIES CUDA_ARCHITECTURES OFF)
+target_link_libraries(low_load_lookup_test gtest_main)
+
 add_executable(find_or_insert_test tests/find_or_insert_test.cc.cu)
 target_compile_features(find_or_insert_test PUBLIC cxx_std_14)
 set_target_properties(find_or_insert_test PROPERTIES  CUDA_ARCHITECTURES OFF)

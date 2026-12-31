@@ -142,6 +142,8 @@ struct HashTableOptions {
       device_memory_pool;  ///< Configuration options for device memory pool.
   MemoryPoolOptions
       host_memory_pool;  ///< Configuration options for host memory pool.
+  bool optimize_low_load_metadata = false;  ///< Fixed-layout pointer view.
+  bool optimize_low_load_find = false;      ///< Opt in to dim32 float lookup.
 };
 
 /**
@@ -983,24 +985,30 @@ class HashTable : public HashTableBase<K, V, S> {
    * table object.
    */
   ~HashTable() {
-    if (initialized_) {
-      CUDA_CHECK(cudaDeviceSynchronize());
-
-      initialized_ = false;
-      destroy_table<key_type, value_type, score_type>(&table_, allocator_);
-      allocator_->free(MemoryType::Device, d_table_);
-      allocator_->free(MemoryType::Device, cpu_payload_owners_);
-      dev_mem_pool_.reset();
-      host_mem_pool_.reset();
-
-      CUDA_CHECK(cudaDeviceSynchronize());
-      if (default_allocator_ && allocator_ != nullptr) {
-        delete allocator_;
-      }
-    }
+    if (initialized_) release_table_storage();
   }
 
  private:
+  // The core table and both pools are complete before optional metadata
+  // construction begins. The same teardown also permits retrying failed init.
+  void release_table_storage() {
+    CUDA_CHECK(cudaDeviceSynchronize());
+    release_low_load_metadata();
+    allocator_->free(MemoryType::Device, d_table_);
+    d_table_ = nullptr;
+    allocator_->free(MemoryType::Device, cpu_payload_owners_);
+    cpu_payload_owners_ = nullptr;
+    destroy_table<key_type, value_type, score_type>(&table_, allocator_);
+    table_ = nullptr;
+    dev_mem_pool_.reset();
+    host_mem_pool_.reset();
+    CUDA_CHECK(cudaDeviceSynchronize());
+    if (default_allocator_) delete allocator_;
+    allocator_ = nullptr;
+    thrust_allocator_.set_allocator(nullptr);
+    initialized_ = false;
+  }
+
   HashTable(const HashTable&) = delete;
   HashTable& operator=(const HashTable&) = delete;
   HashTable(HashTable&&) = delete;
@@ -1116,6 +1124,12 @@ class HashTable : public HashTableBase<K, V, S> {
 
     CUDA_CHECK(cudaDeviceSynchronize());
 
+    try {
+      initialize_low_load_metadata();
+    } catch (...) {
+      release_table_storage();
+      throw;
+    }
     initialized_ = true;
     CudaCheckError();
   }
@@ -1147,6 +1161,19 @@ class HashTable : public HashTableBase<K, V, S> {
    *
    * @param stream The CUDA stream that is used to execute the operation.
    * @param unique_key If all keys in the same batch are unique.
+   * @parblock
+   * With `unique_key=false`, single-bucket tables with values in device
+   * memory store each repeated key in one slot. If the API lock is enabled
+   * and the applied strategy is not `kLfu` or `kEpochLfu` (it is
+   * `kCustomized` when @p ignore_evict_strategy is true), a batch of up to
+   * 2^30 keys acts as if it contained only the last occurrence of each key:
+   * that occurrence supplies the value and score, including for eviction and
+   * admission. This needs device workspace of about 12 bytes per key plus 32
+   * to 64 bytes per key for a temporary set. LFU-family strategies add the
+   * increment of every occurrence. They, larger batches and tables without
+   * the API lock keep the claim-based path, whose writer order among repeats
+   * is unspecified.
+   * @endparblock
    *
    * @param ignore_evict_strategy A boolean option indicating whether if
    * the insert_or_assign ignores the evict strategy of table with current
@@ -1232,6 +1259,27 @@ class HashTable : public HashTableBase<K, V, S> {
       check_evict_strategy(scores);
     }
 
+    // Find the last occurrence of each key. Marking reads only the input keys
+    // and pooled workspace, so it is queued before the API lock and runs
+    // while the lock is acquired. The fast-mode branch below checks the mode
+    // again under the lock before it consumes the marks.
+    typename DeviceMemoryPool::template StaticWorkspace<1> dedup_ws;
+    BatchDedup::Word* dedup_set = nullptr;
+    uint32_t* dedup_slots = nullptr;
+    key_type* representatives = nullptr;
+    if (!is_memory_mode() && is_fast_mode() &&
+        dedup_upsert_batch<evict_strategy_>(n, unique_key)) {
+      MultiVector<BatchDedup::Word, uint32_t, key_type> mv(
+          BatchDedup::capacity(n), n, n);
+      dedup_ws = dev_mem_pool_->get_workspace<1>(mv.total_size(), stream);
+      auto temp_storage = dedup_ws.template get<uint8_t*>(0);
+      dedup_set = get_vector<0>(mv, temp_storage);
+      dedup_slots = get_vector<1>(mv, temp_storage);
+      representatives = get_vector<2>(mv, temp_storage);
+      launch_batch_dedup_mark<key_type>(keys, n, dedup_set, dedup_slots,
+                                        stream);
+    }
+
     std::unique_ptr<insert_unique_lock> lock_ptr;
     if (options_.api_lock) {
       lock_ptr = std::make_unique<insert_unique_lock>(mutex_, stream);
@@ -1266,24 +1314,49 @@ class HashTable : public HashTableBase<K, V, S> {
 
       using Selector = KernelSelector_Upsert<key_type, value_type, score_type,
                                              evict_strategy_, ArchTag>;
-      if (Selector::callable(unique_key,
-                             static_cast<uint32_t>(options_.max_bucket_size),
-                             static_cast<uint32_t>(options_.dim))) {
-        typename Selector::Params kernelParams(
-            load_factor, table_->buckets, table_->buckets_size,
-            table_->buckets_num,
-            static_cast<uint32_t>(options_.max_bucket_size),
-            static_cast<uint32_t>(options_.dim), keys, values, scores, n,
-            global_epoch_, outcomes);
-        Selector::select_kernel(kernelParams, stream);
+      auto upsert = [&](const key_type* batch_keys, bool batch_unique) {
+        if (Selector::callable(batch_unique,
+                               static_cast<uint32_t>(options_.max_bucket_size),
+                               static_cast<uint32_t>(options_.dim))) {
+          typename Selector::Params kernelParams(
+              load_factor, table_->buckets, table_->buckets_size,
+              table_->buckets_num,
+              static_cast<uint32_t>(options_.max_bucket_size),
+              static_cast<uint32_t>(options_.dim), batch_keys, values, scores,
+              n, global_epoch_, outcomes);
+          Selector::select_kernel(kernelParams, stream);
+        } else {
+          using Selector =
+              SelectUpsertKernelWithIO<key_type, value_type, score_type,
+                                       evict_strategy_>;
+          Selector::execute_kernel(load_factor, options_.block_size,
+                                   options_.max_bucket_size,
+                                   table_->buckets_num, options_.dim, stream, n,
+                                   d_table_, table_->buckets, batch_keys,
+                                   reinterpret_cast<const value_type*>(values),
+                                   scores, global_epoch_, batch_unique);
+        }
+      };
+      // A marked batch acts as a batch of distinct keys: the tile kernel
+      // skips every occurrence but the last one, and the other kernels read
+      // a key copy that masks those occurrences.
+      const bool marked = dedup_slots != nullptr;
+      if ((unique_key || marked) && outcomes == nullptr &&
+          upsert_tile_kernel_preferred(load_factor)) {
+        using TileSelector =
+            SelectUpsertKernelWithIO<key_type, value_type, score_type,
+                                     evict_strategy_>;
+        TileSelector::template launch_unique<8, 128>(
+            options_.block_size, options_.max_bucket_size, table_->buckets_num,
+            options_.dim, stream, n, d_table_, table_->buckets, keys,
+            reinterpret_cast<const value_type*>(values), scores, global_epoch_,
+            dedup_set, dedup_slots);
+      } else if (marked) {
+        launch_batch_dedup_elect<key_type>(keys, n, dedup_set, dedup_slots,
+                                           representatives, stream);
+        upsert(representatives, true);
       } else {
-        using Selector = SelectUpsertKernelWithIO<key_type, value_type,
-                                                  score_type, evict_strategy_>;
-        Selector::execute_kernel(
-            load_factor, options_.block_size, options_.max_bucket_size,
-            table_->buckets_num, options_.dim, stream, n, d_table_,
-            table_->buckets, keys, reinterpret_cast<const value_type*>(values),
-            scores, global_epoch_);
+        upsert(keys, unique_key);
       }
     } else {
       auto sortOp = SortPairOp<uintptr_t, int>();
@@ -2395,6 +2468,87 @@ class HashTable : public HashTableBase<K, V, S> {
    * @param stream The CUDA stream that is used to execute the operation.
    *
    */
+ private:
+  using LookupLayout = LowLoadLookupLayout;
+  unsigned long long* low_load_keys_view_ = nullptr;
+  LowLoadSliceBases<value_type> low_load_slice_bases_{};
+  std::atomic<bool> low_load_metadata_ready_{false};
+
+  void initialize_low_load_metadata() {
+#if defined(__CUDACC_VER_MAJOR__) && \
+    (__CUDACC_VER_MAJOR__ > 11 ||    \
+     (__CUDACC_VER_MAJOR__ == 11 && __CUDACC_VER_MINOR__ >= 7))
+    if constexpr (std::is_same<key_type, uint64_t>::value &&
+                  std::is_same<value_type, float>::value) {
+      if (!options_.optimize_low_load_metadata ||
+          !options_.optimize_low_load_find || !options_.api_lock ||
+          options_.init_capacity != options_.max_capacity ||
+          !LookupLayout::supports_compact(*table_))
+        return;
+      constexpr size_t bytes = LookupLayout::kViewBytes;
+      int device = 0;
+      cudaDeviceProp properties{};
+      CUDA_CHECK(cudaGetDevice(&device));
+      CUDA_CHECK(cudaGetDeviceProperties(&properties, device));
+      if (properties.major < 8 ||
+          size_t(properties.persistingL2CacheMaxSize) < bytes ||
+          size_t(properties.accessPolicyMaxWindowSize) < bytes)
+        return;
+      size_t budget = 0;
+      CUDA_CHECK(cudaDeviceGetLimit(&budget, cudaLimitPersistingL2CacheSize));
+      if (budget < bytes) return;
+      cudaStreamAttrValue current{};
+      CUDA_CHECK(cudaStreamGetAttribute(
+          0, cudaStreamAttributeAccessPolicyWindow, &current));
+      if (current.accessPolicyWindow.num_bytes != 0) return;
+
+      // Publish only a fully populated view. Other API calls must never see
+      // the temporary allocation if building it fails.
+      void* allocation = nullptr;
+      try {
+        allocator_->alloc(MemoryType::Device, &allocation, bytes);
+        MERLIN_CHECK(allocation != nullptr, "Missing low-load key view");
+        build_low_load_key_view<<<(table_->buckets_num + 255) / 256, 256>>>(
+            table_->buckets, static_cast<unsigned long long*>(allocation),
+            table_->buckets_num);
+        CUDA_CHECK(cudaGetLastError());
+        CUDA_CHECK(cudaDeviceSynchronize());
+      } catch (...) {
+        if (allocation) allocator_->free(MemoryType::Device, allocation);
+        throw;
+      }
+      for (size_t i = 0; i < LookupLayout::kSliceCount; ++i)
+        low_load_slice_bases_.p[i] = table_->slices[i];
+      low_load_keys_view_ = static_cast<unsigned long long*>(allocation);
+      low_load_metadata_ready_.store(true, std::memory_order_release);
+    }
+#endif
+  }
+
+  void release_low_load_metadata() {
+    if (low_load_keys_view_ == nullptr) return;
+    low_load_metadata_ready_.store(false, std::memory_order_release);
+    allocator_->free(MemoryType::Device, low_load_keys_view_);
+    low_load_keys_view_ = nullptr;
+    low_load_slice_bases_ = {};
+  }
+
+ public:
+  bool using_low_load_metadata() const noexcept {
+    return low_load_metadata_ready_.load(std::memory_order_acquire);
+  }
+  size_t low_load_metadata_bytes() const noexcept {
+    return using_low_load_metadata() ? LookupLayout::kViewBytes : 0;
+  }
+  void reset_low_load_metadata() {
+    if (!using_low_load_metadata()) return;
+    std::unique_ptr<update_read_lock> lock_ptr;
+    if (options_.api_lock)
+      lock_ptr = std::make_unique<update_read_lock>(mutex_, cudaStream_t{});
+    CUDA_CHECK(cudaDeviceSynchronize());
+    release_low_load_metadata();
+  }
+
   void find(const size_type n, const key_type* keys,  // (n)
             value_type* values,                       // (n, DIM)
             bool* founds,                             // (n)
@@ -2423,6 +2577,57 @@ class HashTable : public HashTableBase<K, V, S> {
       DualSelector::select_kernel(lookupParams, table_->buckets_size, stream);
       CudaCheckError();
       return;
+    }
+
+    // The opt-in preserves the public API lock, found-mask reset and outputs.
+    // All unsupported layouts and MEMORY_MODE retain their original path.
+    if constexpr (std::is_same<key_type, uint64_t>::value &&
+                  std::is_same<value_type, float>::value) {
+      if (options_.optimize_low_load_find && LookupLayout::supports(*table_) &&
+          n <= size_t(std::numeric_limits<uint32_t>::max()) /
+                   LookupLayout::kTile) {
+        using FF = FoundFunctorV1<key_type>;
+        constexpr unsigned block = LookupLayout::kBlock;
+        const unsigned grid = (n * LookupLayout::kTile + block - 1) / block;
+        if (low_load_keys_view_ != nullptr && stream == 0) {
+#if CUDART_VERSION >= 11080
+          // A launch attribute cannot leave a dangling stream window when the
+          // table is destroyed from a different host thread under PTDS.
+          cudaLaunchAttribute hint{};
+          hint.id = cudaLaunchAttributeAccessPolicyWindow;
+          auto& window = hint.val.accessPolicyWindow;
+          window.base_ptr = low_load_keys_view_;
+          window.num_bytes = LookupLayout::kViewBytes;
+          window.hitRatio = 1.0f;
+          window.hitProp = cudaAccessPropertyPersisting;
+          window.missProp = cudaAccessPropertyStreaming;
+          cudaLaunchConfig_t config{};
+          config.gridDim = grid;
+          config.blockDim = block;
+          config.stream = stream;
+          config.attrs = &hint;
+          config.numAttrs = 1;
+          CUDA_CHECK(cudaLaunchKernelEx(
+              &config,
+              lookup_kernel_low_load_compact<key_type, value_type, score_type,
+                                             FF>,
+              table_->buckets, table_->buckets_num, low_load_keys_view_,
+              low_load_slice_bases_, keys, values, scores, FF(founds), n));
+#else
+          lookup_kernel_low_load_compact<key_type, value_type, score_type, FF>
+              <<<grid, block, 0, stream>>>(
+                  table_->buckets, table_->buckets_num, low_load_keys_view_,
+                  low_load_slice_bases_, keys, values, scores, FF(founds), n);
+#endif
+          CudaCheckError();
+          return;
+        }
+        lookup_kernel_low_load_fixed<key_type, value_type, score_type, FF>
+            <<<grid, block, 0, stream>>>(table_->buckets, table_->buckets_num,
+                                         keys, values, scores, FF(founds), n);
+        CudaCheckError();
+        return;
+      }
     }
 
     if (is_fast_mode()) {
@@ -2776,6 +2981,217 @@ class HashTable : public HashTableBase<K, V, S> {
     CudaCheckError();
   }
 
+  /**
+   * @brief Searches the table for the keys, copies the value of every key
+   * that is found and assigns it a new score, in one pass.
+   *
+   * The table must keep its values in device memory (`is_fast_mode`), use
+   * one bucket per key (not `TableMode::kMemory`) and hold 128 slots per
+   * bucket; otherwise the call throws.
+   *
+   * A found key gets its score updated as `assign_scores` would update it,
+   * once per call even if the key repeats in the batch: by its last
+   * occurrence's score for `kCustomized`, by its last occurrence's increment
+   * for `kLfu` and `kEpochLfu`, and by the device clock (and global epoch)
+   * for `kLru` and `kEpochLru`. Every occurrence of a found key gets the value
+   * and `true` in @p founds. A missed key, including a reserved key, gets
+   * `false` and its row of @p values is left unchanged. No key is inserted.
+   *
+   * With the API lock, the call excludes every other API call of the table
+   * while it runs (like `insert_or_assign`), so values are copied without
+   * locking keys. Without it, each score update and value copy holds the
+   * key's slot lock, and a slot held by a concurrent operation is waited
+   * for, as in `assign_scores`.
+   *
+   * @param n Number of keys.
+   * @param keys The keys on GPU-accessible memory with shape (n).
+   * @param values The output values on GPU-accessible memory with shape
+   * (n, DIM).
+   * @param founds The output flags on GPU-accessible memory with shape (n).
+   * @param scores The scores (or increments) on GPU-accessible memory with
+   * shape (n), with the same rules as for `assign_scores`: `nullptr` for
+   * `kLru` and `kEpochLru`, required for the other strategies.
+   * @param stream The CUDA stream that is used to execute the operation.
+   * @param unique_key If all keys in the same batch are unique.
+   * @parblock
+   * With `unique_key=false`, repeated keys are detected with a temporary set
+   * of 36 to 68 bytes per key in device workspace, for at most 2^30 keys.
+   * Larger non-unique batches throw. With the API lock and `kLru` or
+   * `kEpochLru`, no set is needed: every occurrence may store the time.
+   * @endparblock
+   */
+  void find_and_assign_scores(const size_type n,
+                              const key_type* keys,                // (n)
+                              value_type* values,                  // (n, DIM)
+                              bool* founds,                        // (n)
+                              const score_type* scores = nullptr,  // (n)
+                              cudaStream_t stream = 0, bool unique_key = true) {
+    find_and_assign_scores_impl<false>(n, keys, values, founds, scores,
+                                       score_type{}, nullptr, stream,
+                                       unique_key);
+  }
+
+  /**
+   * @brief `find_and_assign_scores` that also fills the row of every missed
+   * key in the same kernel, for example from a backing store.
+   *
+   * @p on_miss is a device functor that is called for every occurrence of a
+   * missed key that is not reserved, by all 32 threads of a warp-sized tile:
+   * @code
+   * template <class Tile>
+   * __device__ void operator()(const Tile& g, size_t index, const K& key,
+   *                            V* row, size_t dim) const;
+   * @endcode
+   * `row` is `values + index * dim`. The threads may split the row with
+   * `g.thread_rank()` and `g.size()`. The functor must not access the table.
+   * @p founds still reports `false` for such keys.
+   */
+  template <typename MissHandler>
+  void find_and_assign_scores(const size_type n,
+                              const key_type* keys,      // (n)
+                              value_type* values,        // (n, DIM)
+                              bool* founds,              // (n)
+                              const score_type* scores,  // (n)
+                              cudaStream_t stream, bool unique_key,
+                              const MissHandler& on_miss) {
+    find_and_assign_scores_impl<false, MissHandler, kMissHandlerTile>(
+        n, keys, values, founds, scores, score_type{}, nullptr, stream,
+        unique_key, on_miss);
+  }
+
+  /**
+   * @brief `find_and_assign_scores` with one score for every key, for
+   * `EvictStrategy::kCustomized` tables.
+   *
+   * Every found key gets @p score. If @p assigned_scores is not `nullptr`, it
+   * receives @p score at every index (n entries), so the same keys can be
+   * passed to `insert_or_assign` afterwards without a separate fill. With the
+   * API lock, repeated keys need no workspace: all their occurrences store
+   * the same score.
+   *
+   * @param n Number of keys.
+   * @param keys The keys on GPU-accessible memory with shape (n).
+   * @param values The output values on GPU-accessible memory with shape
+   * (n, DIM).
+   * @param founds The output flags on GPU-accessible memory with shape (n).
+   * @param score The score assigned to every found key.
+   * @param assigned_scores Optional output on GPU-accessible memory with shape
+   * (n).
+   * @param stream The CUDA stream that is used to execute the operation.
+   * @param unique_key If all keys in the same batch are unique.
+   */
+  void find_and_assign_scores_constant(const size_type n,
+                                       const key_type* keys,  // (n)
+                                       value_type* values,    // (n, DIM)
+                                       bool* founds,          // (n)
+                                       const score_type score,
+                                       score_type* assigned_scores = nullptr,
+                                       cudaStream_t stream = 0,
+                                       bool unique_key = true) {
+    MERLIN_CHECK(evict_strategy == EvictStrategy::kCustomized,
+                 "find_and_assign_scores_constant requires "
+                 "EvictStrategy::kCustomized.");
+    find_and_assign_scores_impl<true>(n, keys, values, founds, nullptr, score,
+                                      assigned_scores, stream, unique_key);
+  }
+
+  /**
+   * @brief `find_and_assign_scores_constant` that also fills the row of every
+   * missed key in the same kernel; @p on_miss is as for
+   * `find_and_assign_scores`.
+   */
+  template <typename MissHandler>
+  void find_and_assign_scores_constant(const size_type n,
+                                       const key_type* keys,  // (n)
+                                       value_type* values,    // (n, DIM)
+                                       bool* founds,          // (n)
+                                       const score_type score,
+                                       score_type* assigned_scores,
+                                       cudaStream_t stream, bool unique_key,
+                                       const MissHandler& on_miss) {
+    MERLIN_CHECK(evict_strategy == EvictStrategy::kCustomized,
+                 "find_and_assign_scores_constant requires "
+                 "EvictStrategy::kCustomized.");
+    find_and_assign_scores_impl<true, MissHandler, kMissHandlerTile>(
+        n, keys, values, founds, nullptr, score, assigned_scores, stream,
+        unique_key, on_miss);
+  }
+
+ private:
+  // Lookups in device memory run fastest with 8 threads per key. With a
+  // handler that reads host-resident rows, one warp per key measured faster.
+  static constexpr uint32_t kMissHandlerTile = 32;
+
+  /*
+   * Shared body of the find_and_assign_scores family. `miss` runs for every
+   * non-reserved missed key, on tiles of `Tile` threads (see
+   * launch_find_and_assign_scores).
+   */
+  template <bool ConstantScore, class Miss = FindAndAssignIgnoreMiss,
+            uint32_t Tile = 8>
+  void find_and_assign_scores_impl(const size_type n, const key_type* keys,
+                                   value_type* values, bool* founds,
+                                   const score_type* scores,
+                                   const score_type constant_score,
+                                   score_type* assigned_scores,
+                                   cudaStream_t stream, bool unique_key,
+                                   const Miss& miss = Miss()) {
+    const auto supported = [this]() {
+      return !is_memory_mode() && is_fast_mode() &&
+             options_.max_bucket_size == 128;
+    };
+    MERLIN_CHECK(supported(),
+                 "find_and_assign_scores requires values in device memory, "
+                 "one bucket per key and 128-slot buckets.");
+    if (n == 0) return;
+    MERLIN_CHECK(keys != nullptr && values != nullptr && founds != nullptr,
+                 "find_and_assign_scores requires keys, values and founds.");
+    if (!ConstantScore) check_evict_strategy(scores);
+
+    const bool key_lock = !options_.api_lock;
+    // Without key locks, repeated stores of the same score, or of the
+    // current time, leave the same result as one store.
+    constexpr bool kIdempotent = ConstantScore ||
+                                 evict_strategy == EvictStrategy::kLru ||
+                                 evict_strategy == EvictStrategy::kEpochLru;
+    const bool dedup = !unique_key && (key_lock || !kIdempotent);
+    MERLIN_CHECK(!dedup || n <= BatchDedup::kMaxBatch,
+                 "find_and_assign_scores supports at most 2^30 keys with "
+                 "unique_key=false.");
+
+    // Marking reads only the keys and pooled workspace, so it is queued
+    // before the API lock, as in insert_or_assign.
+    typename DeviceMemoryPool::template StaticWorkspace<1> dedup_ws;
+    BatchDedup::Word* dedup_set = nullptr;
+    uint32_t* dedup_slots = nullptr;
+    if (dedup) {
+      MultiVector<BatchDedup::Word, uint32_t> mv(BatchDedup::capacity(n), n);
+      dedup_ws = dev_mem_pool_->get_workspace<1>(mv.total_size(), stream);
+      auto temp_storage = dedup_ws.template get<uint8_t*>(0);
+      dedup_set = get_vector<0>(mv, temp_storage);
+      dedup_slots = get_vector<1>(mv, temp_storage);
+      launch_batch_dedup_mark<key_type>(keys, n, dedup_set, dedup_slots,
+                                        stream);
+    }
+
+    std::unique_ptr<insert_unique_lock> lock_ptr;
+    if (options_.api_lock) {
+      lock_ptr = std::make_unique<insert_unique_lock>(mutex_, stream);
+    }
+    // Capacity changes take the API lock; check the layout again under it.
+    MERLIN_CHECK(supported(),
+                 "find_and_assign_scores requires values in device memory, "
+                 "one bucket per key and 128-slot buckets.");
+
+    launch_find_and_assign_scores<key_type, value_type, score_type,
+                                  evict_strategy, ConstantScore, Miss, Tile>(
+        table_->buckets, table_->buckets_num, options_.dim, keys, values,
+        founds, scores, constant_score, assigned_scores, global_epoch_,
+        dedup_set, dedup_slots, n, key_lock, stream, miss);
+    CudaCheckError();
+  }
+
+ public:
   /**
    * @brief Checks if there are elements with key equivalent to `keys` in the
    * table.
@@ -3528,6 +3944,7 @@ class HashTable : public HashTableBase<K, V, S> {
       const auto old_capacity = capacity();
       while (capacity() < new_capacity &&
              capacity() * 2 <= options_.max_capacity) {
+        release_low_load_metadata();
         double_capacity<key_type, value_type, score_type>(&table_, allocator_);
         CUDA_CHECK(cudaDeviceSynchronize());
         sync_table_configuration();
@@ -3848,6 +4265,30 @@ class HashTable : public HashTableBase<K, V, S> {
     return options_.table_mode == TableMode::kMemory;
   }
 
+  // Whether a single-bucket HBM upsert with possibly repeated keys first
+  // elects one occurrence per key and then runs the unique-key kernels.
+  // LFU-family strategies add every occurrence's increment and keep the
+  // claim-based path. So do tables without the API lock: their concurrent
+  // upserts can share keys across batches, which only the claims coordinate.
+  template <int AppliedStrategy>
+  inline bool dedup_upsert_batch(size_type n, bool unique_key) const noexcept {
+    return !unique_key && options_.api_lock &&
+           AppliedStrategy != EvictStrategy::kLfu &&
+           AppliedStrategy != EvictStrategy::kEpochLfu &&
+           n <= BatchDedup::kMaxBatch;
+  }
+
+  // Whether a batch of distinct keys takes the 8-lane tile kernel instead of
+  // TLPv2. On an H100 NVL with 128-slot buckets, the tile kernel was at least
+  // as fast for 64- to 256-byte value rows at loads up to 0.6, and slower for
+  // 512-byte rows or, depending on the row size, at loads of 0.7 to 0.9.
+  // Rows of up to 32 bytes keep TLPv1, which was not compared.
+  inline bool upsert_tile_kernel_preferred(float load_factor) const noexcept {
+    const size_t row_bytes = options_.dim * sizeof(value_type);
+    return options_.max_bucket_size == 128 && row_bytes > 32 &&
+           row_bytes <= 256 && load_factor <= kUpsertTileMaxLoad;
+  }
+
   /**
    * @brief Returns the load factor by sampling up to 1024 buckets.
    *
@@ -3951,6 +4392,7 @@ class HashTable : public HashTableBase<K, V, S> {
   bool initialized_ = false;
   mutable group_shared_mutex mutex_;
   const unsigned int kernel_select_interval_ = 7;
+  static constexpr float kUpsertTileMaxLoad = 0.6f;
   std::unique_ptr<DeviceMemoryPool> dev_mem_pool_;
   std::unique_ptr<HostMemoryPool> host_mem_pool_;
   allocator_type* allocator_;

@@ -837,23 +837,25 @@ struct SelectPipelineLookupKernelWithIO {
     constexpr uint32_t buf_size_v2 = ValueBufConfig::size_pipeline_v2;
 
     uint32_t total_value_size = static_cast<uint32_t>(params.dim * sizeof(V));
+    const uintptr_t alignment =
+        reinterpret_cast<uintptr_t>(params.values) | total_value_size;
 
     if (params.scores == nullptr) {
       using CopyScore = CopyScoreEmpty<S, K, BUCKET_SIZE>;
       if (total_value_size <= buf_size_v1) {
-        if (total_value_size % sizeof(float4) == 0) {
+        if (alignment % sizeof(float4) == 0) {
           using VecV = float4;
           LaunchPipelineLookupV1<K, V, S, CopyScore, VecV,
                                  buf_size_v1>::launch_kernel(params, stream);
-        } else if (total_value_size % sizeof(float2) == 0) {
+        } else if (alignment % sizeof(float2) == 0) {
           using VecV = float2;
           LaunchPipelineLookupV1<K, V, S, CopyScore, VecV,
                                  buf_size_v1>::launch_kernel(params, stream);
-        } else if (total_value_size % sizeof(float) == 0) {
+        } else if (alignment % sizeof(float) == 0) {
           using VecV = float;
           LaunchPipelineLookupV1<K, V, S, CopyScore, VecV,
                                  buf_size_v1>::launch_kernel(params, stream);
-        } else if (total_value_size % sizeof(uint16_t) == 0) {
+        } else if (alignment % sizeof(uint16_t) == 0) {
           using VecV = uint16_t;
           LaunchPipelineLookupV1<K, V, S, CopyScore, VecV,
                                  buf_size_v1>::launch_kernel(params, stream);
@@ -863,19 +865,19 @@ struct SelectPipelineLookupKernelWithIO {
                                  buf_size_v1>::launch_kernel(params, stream);
         }
       } else {
-        if (total_value_size % sizeof(float4) == 0) {
+        if (alignment % sizeof(float4) == 0) {
           using VecV = float4;
           LaunchPipelineLookupV2<K, V, S, CopyScore, VecV,
                                  buf_size_v2>::launch_kernel(params, stream);
-        } else if (total_value_size % sizeof(float2) == 0) {
+        } else if (alignment % sizeof(float2) == 0) {
           using VecV = float2;
           LaunchPipelineLookupV2<K, V, S, CopyScore, VecV,
                                  buf_size_v2>::launch_kernel(params, stream);
-        } else if (total_value_size % sizeof(float) == 0) {
+        } else if (alignment % sizeof(float) == 0) {
           using VecV = float;
           LaunchPipelineLookupV2<K, V, S, CopyScore, VecV,
                                  buf_size_v2>::launch_kernel(params, stream);
-        } else if (total_value_size % sizeof(uint16_t) == 0) {
+        } else if (alignment % sizeof(uint16_t) == 0) {
           using VecV = uint16_t;
           LaunchPipelineLookupV2<K, V, S, CopyScore, VecV,
                                  buf_size_v2>::launch_kernel(params, stream);
@@ -888,19 +890,19 @@ struct SelectPipelineLookupKernelWithIO {
     } else {
       using CopyScore = CopyScoreByPassCache<S, K, BUCKET_SIZE>;
       if (total_value_size <= buf_size_v1) {
-        if (total_value_size % sizeof(float4) == 0) {
+        if (alignment % sizeof(float4) == 0) {
           using VecV = float4;
           LaunchPipelineLookupV1<K, V, S, CopyScore, VecV,
                                  buf_size_v1>::launch_kernel(params, stream);
-        } else if (total_value_size % sizeof(float2) == 0) {
+        } else if (alignment % sizeof(float2) == 0) {
           using VecV = float2;
           LaunchPipelineLookupV1<K, V, S, CopyScore, VecV,
                                  buf_size_v1>::launch_kernel(params, stream);
-        } else if (total_value_size % sizeof(float) == 0) {
+        } else if (alignment % sizeof(float) == 0) {
           using VecV = float;
           LaunchPipelineLookupV1<K, V, S, CopyScore, VecV,
                                  buf_size_v1>::launch_kernel(params, stream);
-        } else if (total_value_size % sizeof(uint16_t) == 0) {
+        } else if (alignment % sizeof(uint16_t) == 0) {
           using VecV = uint16_t;
           LaunchPipelineLookupV1<K, V, S, CopyScore, VecV,
                                  buf_size_v1>::launch_kernel(params, stream);
@@ -910,19 +912,19 @@ struct SelectPipelineLookupKernelWithIO {
                                  buf_size_v1>::launch_kernel(params, stream);
         }
       } else {
-        if (total_value_size % sizeof(float4) == 0) {
+        if (alignment % sizeof(float4) == 0) {
           using VecV = float4;
           LaunchPipelineLookupV2<K, V, S, CopyScore, VecV,
                                  buf_size_v2>::launch_kernel(params, stream);
-        } else if (total_value_size % sizeof(float2) == 0) {
+        } else if (alignment % sizeof(float2) == 0) {
           using VecV = float2;
           LaunchPipelineLookupV2<K, V, S, CopyScore, VecV,
                                  buf_size_v2>::launch_kernel(params, stream);
-        } else if (total_value_size % sizeof(float) == 0) {
+        } else if (alignment % sizeof(float) == 0) {
           using VecV = float;
           LaunchPipelineLookupV2<K, V, S, CopyScore, VecV,
                                  buf_size_v2>::launch_kernel(params, stream);
-        } else if (total_value_size % sizeof(uint16_t) == 0) {
+        } else if (alignment % sizeof(uint16_t) == 0) {
           using VecV = uint16_t;
           LaunchPipelineLookupV2<K, V, S, CopyScore, VecV,
                                  buf_size_v2>::launch_kernel(params, stream);
@@ -993,6 +995,172 @@ __global__ void lookup_kernel_with_io(
     }
   }
 }
+
+// Each tile copies one row in two float4 transfers per lane. The compact
+// variant keeps one pointer per bucket and reconstructs the value address
+// from a small array of HBM slice bases passed as kernel parameters.
+struct LowLoadLookupLayout {
+  static constexpr unsigned kTile = 4;
+  static constexpr unsigned kDim = 2 * kTile * sizeof(float4) / sizeof(float);
+  static constexpr unsigned kBucketSlots = 128;
+  static constexpr unsigned kBucketValues = kBucketSlots * kDim;
+  static constexpr unsigned kBlock = 128;
+  static constexpr size_t kCapacity = size_t{1} << 27;
+  static constexpr size_t kSliceBytes = size_t{2} << 30;
+  static constexpr size_t kBucketCount = kCapacity / kBucketSlots;
+  static constexpr size_t kBucketsPerSlice =
+      kSliceBytes / (kBucketValues * sizeof(float));
+  static constexpr size_t kSliceCount = kBucketCount / kBucketsPerSlice;
+  static constexpr size_t kViewBytes =
+      kBucketCount * sizeof(unsigned long long);
+
+  static_assert(kBucketSlots % kTile == 0 && kBlock % kTile == 0);
+  static_assert(kCapacity % kBucketSlots == 0 &&
+                kSliceBytes % (kBucketValues * sizeof(float)) == 0 &&
+                kBucketCount % kBucketsPerSlice == 0);
+
+  template <class K, class V, class S>
+  static bool supports(const Table<K, V, S>& table) {
+    return table.is_pure_hbm && !table.dual_bucket_mode && table.dim == kDim &&
+           table.bucket_max_size == kBucketSlots && table.buckets_num != 0 &&
+           (table.buckets_num & (table.buckets_num - 1)) == 0;
+  }
+
+  template <class K, class V, class S>
+  static bool supports_compact(const Table<K, V, S>& table) {
+    return supports(table) && table.buckets_num == kBucketCount &&
+           table.bytes_per_slice == kSliceBytes &&
+           table.num_of_memory_slices == kSliceCount;
+  }
+};
+
+template <class K, class V, class S, class FF>
+__global__ void lookup_kernel_low_load_fixed(
+    Bucket<K, V, S>* buckets, size_t buckets_num, const K* __restrict keys,
+    V* __restrict values, S* __restrict scores, FF found_functor, size_t n) {
+  using Layout = LowLoadLookupLayout;
+  constexpr unsigned TILE = Layout::kTile;
+  auto g = cg::tiled_partition<TILE>(cg::this_thread_block());
+  unsigned rank = g.thread_rank();
+  size_t idx = (size_t(blockIdx.x) * blockDim.x + threadIdx.x) / TILE;
+  if (idx >= n) return;
+  K key = keys[idx];
+  if (IS_RESERVED_KEY<K>(key)) return;
+  K hash = Murmur3HashDevice(key);
+  auto* bucket = buckets + ((hash / Layout::kBucketSlots) & (buckets_num - 1));
+  unsigned start =
+      static_cast<unsigned>(hash % Layout::kBucketSlots) / TILE * TILE;
+  int pos = -1;
+  bool found = false;
+#pragma unroll 1
+  for (unsigned off = 0; off < Layout::kBucketSlots; off += TILE) {
+    unsigned p = (start + off + rank) % Layout::kBucketSlots;
+    K expected = bucket->keys(p)->load(cuda::std::memory_order_relaxed);
+    unsigned vote = g.ballot(expected == key);
+    if (vote) {
+      pos = g.shfl(p, __ffs(vote) - 1);
+      found = true;
+      break;
+    }
+    if (g.any(expected == static_cast<K>(EMPTY_KEY))) break;
+  }
+  if (found) {
+    const V* src = bucket->vectors + size_t(pos) * Layout::kDim;
+    V* dst = values + idx * Layout::kDim;
+    if ((reinterpret_cast<uintptr_t>(dst) & 15) == 0) {
+      const float4* a = reinterpret_cast<const float4*>(src);
+      float4* b = reinterpret_cast<float4*>(dst);
+      b[rank] = a[rank];
+      b[rank + TILE] = a[rank + TILE];
+    } else {
+#pragma unroll
+      for (unsigned j = rank; j < Layout::kDim; j += TILE) dst[j] = src[j];
+    }
+    if (rank == 0 && scores != nullptr)
+      scores[idx] = bucket->scores(pos)->load(cuda::std::memory_order_relaxed);
+  }
+  if (rank == 0) found_functor(idx, key, found);
+}
+
+#if defined(__CUDACC_VER_MAJOR__) && \
+    (__CUDACC_VER_MAJOR__ > 11 ||    \
+     (__CUDACC_VER_MAJOR__ == 11 && __CUDACC_VER_MINOR__ >= 7))
+#define HKV_LOW_LOAD_GRID_CONSTANT __grid_constant__
+#else
+#define HKV_LOW_LOAD_GRID_CONSTANT
+#endif
+
+template <class V>
+struct LowLoadSliceBases {
+  const V* p[LowLoadLookupLayout::kSliceCount];
+};
+template <class K, class V, class S>
+__global__ void build_low_load_key_view(const Bucket<K, V, S>* buckets,
+                                        unsigned long long* keys_view,
+                                        size_t n) {
+  size_t i = size_t(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (i < n)
+    keys_view[i] = reinterpret_cast<unsigned long long>(buckets[i].keys_);
+}
+template <class K, class V, class S, class FF>
+__global__ void lookup_kernel_low_load_compact(
+    const Bucket<K, V, S>* buckets, size_t buckets_num,
+    const unsigned long long* keys_view,
+    const HKV_LOW_LOAD_GRID_CONSTANT LowLoadSliceBases<V> slices,
+    const K* __restrict keys, V* __restrict values, S* __restrict scores,
+    FF found_functor, size_t n) {
+  using Layout = LowLoadLookupLayout;
+  constexpr unsigned TILE = Layout::kTile;
+  auto g = cg::tiled_partition<TILE>(cg::this_thread_block());
+  unsigned rank = g.thread_rank();
+  size_t idx = (size_t(blockIdx.x) * blockDim.x + threadIdx.x) / TILE;
+  if (idx >= n) return;
+  K key = keys[idx];
+  if (IS_RESERVED_KEY<K>(key)) return;
+  K hash = Murmur3HashDevice(key);
+  unsigned bkt = unsigned((hash / Layout::kBucketSlots) & (buckets_num - 1));
+  unsigned start =
+      static_cast<unsigned>(hash % Layout::kBucketSlots) / TILE * TILE;
+  AtomicKey<K>* key_ptr;
+  const V* vector_ptr;
+  key_ptr = reinterpret_cast<AtomicKey<K>*>(__ldg(keys_view + bkt));
+  vector_ptr = slices.p[bkt / Layout::kBucketsPerSlice] +
+               (bkt % Layout::kBucketsPerSlice) * Layout::kBucketValues;
+  int pos = -1;
+  bool found = false;
+#pragma unroll 1
+  for (unsigned off = 0; off < Layout::kBucketSlots; off += TILE) {
+    unsigned p = (start + off + rank) % Layout::kBucketSlots;
+    K expected = key_ptr[p].load(cuda::std::memory_order_relaxed);
+    unsigned vote = g.ballot(expected == key);
+    if (vote) {
+      pos = g.shfl(p, __ffs(vote) - 1);
+      found = true;
+      break;
+    }
+    if (g.any(expected == static_cast<K>(EMPTY_KEY))) break;
+  }
+  if (found) {
+    const V* src = vector_ptr + size_t(pos) * Layout::kDim;
+    V* dst = values + idx * Layout::kDim;
+    if ((reinterpret_cast<uintptr_t>(dst) & 15) == 0) {
+      const float4* a = reinterpret_cast<const float4*>(src);
+      float4* b = reinterpret_cast<float4*>(dst);
+      float4 x = a[rank], y = a[rank + TILE];
+      b[rank] = x;
+      b[rank + TILE] = y;
+    } else {
+#pragma unroll
+      for (unsigned j = rank; j < Layout::kDim; j += TILE) dst[j] = src[j];
+    }
+    if (rank == 0 && scores != nullptr)
+      scores[idx] =
+          buckets[bkt].scores(pos)->load(cuda::std::memory_order_relaxed);
+  }
+  if (rank == 0) found_functor(idx, key, found);
+}
+
+#undef HKV_LOW_LOAD_GRID_CONSTANT
 
 template <typename K, typename V, typename S, typename FoundFunctor>
 struct SelectLookupKernelWithIOImpl {

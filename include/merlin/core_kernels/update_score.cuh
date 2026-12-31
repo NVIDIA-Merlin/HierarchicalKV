@@ -16,6 +16,7 @@
 
 #pragma once
 
+#include "fast_bucket_div.cuh"
 #include "kernel_utils.cuh"
 
 namespace nv {
@@ -656,14 +657,15 @@ struct KernelSelector_UpdateScore {
  * update with IO operation. This kernel is
  * usually used for the pure HBM mode for better performance.
  */
-template <class K, class V, class S, int Strategy, uint32_t TILE_SIZE = 4>
-__global__ void update_score_kernel(const Table<K, V, S>* __restrict table,
-                                    Bucket<K, V, S>* buckets,
-                                    const size_t bucket_max_size,
-                                    const size_t buckets_num,
-                                    const K* __restrict keys,
-                                    const S* __restrict scores,
-                                    const S global_epoch, const size_t N) {
+template <class K, class V, class S, int Strategy, uint32_t TILE_SIZE = 4,
+          uint32_t FixedBucketCapacity = 0>
+__global__ void update_score_kernel(
+    const Table<K, V, S>* __restrict table, Bucket<K, V, S>* buckets,
+    const size_t bucket_max_size_runtime, const size_t buckets_num,
+    const K* __restrict keys, const S* __restrict scores, const S global_epoch,
+    const size_t N, HkvFastBucketDiv bucket_div) {
+  const size_t bucket_max_size =
+      FixedBucketCapacity ? FixedBucketCapacity : bucket_max_size_runtime;
   auto g = cg::tiled_partition<TILE_SIZE>(cg::this_thread_block());
   int* buckets_size = table->buckets_size;
 
@@ -682,8 +684,17 @@ __global__ void update_score_kernel(const Table<K, V, S>* __restrict table,
     size_t start_idx = 0;
     int src_lane = -1;
 
-    Bucket<K, V, S>* bucket = get_key_position<K>(
-        buckets, update_key, bkt_idx, start_idx, buckets_num, bucket_max_size);
+    Bucket<K, V, S>* bucket = nullptr;
+    if constexpr (FixedBucketCapacity == 128) {
+      const K hashed = Murmur3HashDevice(update_key);
+      const uint64_t h = static_cast<uint64_t>(hashed);
+      bkt_idx = bucket_div.remainder57(h >> 7);
+      start_idx = h & uint64_t(124);  // same original 4-slot alignment
+      bucket = buckets + bkt_idx;
+    } else {
+      bucket = get_key_position<K>(buckets, update_key, bkt_idx, start_idx,
+                                   buckets_num, bucket_max_size);
+    }
 
     OccupyResult occupy_result{OccupyResult::INITIAL};
     const int bucket_size = buckets_size[bkt_idx];
@@ -692,7 +703,7 @@ __global__ void update_score_kernel(const Table<K, V, S>* __restrict table,
       start_idx = (start_idx / TILE_SIZE) * TILE_SIZE;
     }
     do {
-      occupy_result = try_find_and_lock_for_update<K, V, S, TILE_SIZE>(
+      occupy_result = try_find_and_lock_for_update<K, V, S, TILE_SIZE, true>(
           g, bucket, update_key, start_idx, key_pos, src_lane, bucket_max_size);
       if (occupy_result == OccupyResult::CONTINUE) continue;
       if (occupy_result == OccupyResult::REFUSED) continue;
@@ -716,22 +727,37 @@ struct SelectUpdateScoreKernel {
                              const Table<K, V, S>* __restrict table,
                              Bucket<K, V, S>* buckets, const K* __restrict keys,
                              const S* __restrict scores, const S global_epoch) {
+    const HkvFastBucketDiv bucket_div(bucket_max_size == 128 ? buckets_num : 1);
     if (load_factor <= 0.75) {
       const unsigned int tile_size = 4;
       const size_t N = n * tile_size;
       const size_t grid_size = SAFE_GET_GRID_SIZE(N, block_size);
-      update_score_kernel<K, V, S, Strategy, tile_size>
-          <<<grid_size, block_size, 0, stream>>>(table, buckets,
-                                                 bucket_max_size, buckets_num,
-                                                 keys, scores, global_epoch, N);
+      if (bucket_max_size == 128) {
+        update_score_kernel<K, V, S, Strategy, tile_size, 128>
+            <<<grid_size, block_size, 0, stream>>>(
+                table, buckets, bucket_max_size, buckets_num, keys, scores,
+                global_epoch, N, bucket_div);
+      } else {
+        update_score_kernel<K, V, S, Strategy, tile_size>
+            <<<grid_size, block_size, 0, stream>>>(
+                table, buckets, bucket_max_size, buckets_num, keys, scores,
+                global_epoch, N, bucket_div);
+      }
     } else {
       const unsigned int tile_size = 32;
       const size_t N = n * tile_size;
       const size_t grid_size = SAFE_GET_GRID_SIZE(N, block_size);
-      update_score_kernel<K, V, S, Strategy, tile_size>
-          <<<grid_size, block_size, 0, stream>>>(table, buckets,
-                                                 bucket_max_size, buckets_num,
-                                                 keys, scores, global_epoch, N);
+      if (bucket_max_size == 128) {
+        update_score_kernel<K, V, S, Strategy, tile_size, 128>
+            <<<grid_size, block_size, 0, stream>>>(
+                table, buckets, bucket_max_size, buckets_num, keys, scores,
+                global_epoch, N, bucket_div);
+      } else {
+        update_score_kernel<K, V, S, Strategy, tile_size>
+            <<<grid_size, block_size, 0, stream>>>(
+                table, buckets, bucket_max_size, buckets_num, keys, scores,
+                global_epoch, N, bucket_div);
+      }
     }
     return;
   }

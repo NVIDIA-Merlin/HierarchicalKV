@@ -217,6 +217,8 @@ struct Table {
   int slots_number = 0;                  // unused
   int device_id = 0;                     // Device id
   int tile_size;
+  // One fingerprint bitmap per bucket for non-unique HBM upserts.
+  AtomicPos<uint32_t>* upsert_claims;
 };
 
 template <class K, class S>
